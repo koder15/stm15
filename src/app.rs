@@ -530,8 +530,8 @@ impl HelpScreen {
         let lines = vec![
             ("j / ↓", "Move down"),
             ("k / ↑", "Move up"),
-            ("s", "Start selected tunnel"),
-            ("K", "Stop selected tunnel"),
+            ("1", "Start selected tunnel"),
+            ("0", "Stop selected tunnel"),
             ("r", "Restart selected tunnel"),
             ("a", "Add tunnel (blank form)"),
             ("i", "Import from ~/.ssh/config"),
@@ -540,6 +540,7 @@ impl HelpScreen {
             ("h", "Health check all running"),
             ("Ctrl+A", "Start all enabled"),
             ("Ctrl+X", "Stop all"),
+            ("Ctrl+0", "Stop all"),
             ("?", "This help"),
             ("Esc", "Cancel / go back"),
             ("q", "Quit"),
@@ -711,14 +712,19 @@ impl App {
                 }
                 AppMode::Normal
             }
-            KeyCode::Char('s') => {
+            KeyCode::Char('1') => {
                 if let Some(i) = self.selected() {
                     self.pending_actions.push(Action::Start(i));
                     self.notify("Starting tunnel...");
                 }
                 AppMode::Normal
             }
-            KeyCode::Char('K') => {
+            KeyCode::Char('0') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.pending_actions.push(Action::StopAll);
+                self.notify("Stopping all tunnels...");
+                AppMode::Normal
+            }
+            KeyCode::Char('0') => {
                 if let Some(i) = self.selected() {
                     self.pending_actions.push(Action::Stop(i));
                     self.notify("Stopping tunnel...");

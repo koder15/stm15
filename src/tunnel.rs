@@ -397,6 +397,8 @@ fn start_tunnel(t: &Tunnel) {
     *t.health_port.lock().unwrap() = t.config.local_port;
 
     let args = t.build_ssh_args();
+    let local_port = t.config.local_port;
+    let tunnel_type = t.config.tunnel_type.clone();
     let state = t.state.clone();
     let stop_flag = t.stop_flag.clone();
 
@@ -407,7 +409,7 @@ fn start_tunnel(t: &Tunnel) {
         if stop_flag.load(Ordering::SeqCst) {
             return;
         }
-        run_loop(args, stop_flag, state).await;
+        run_loop(args, local_port, tunnel_type, stop_flag, state).await;
     });
 
     *t.task.lock().unwrap() = Some(handle);
@@ -426,8 +428,42 @@ fn stop_tunnel(t: &Tunnel) {
 
 // ── background run loop ─────────────────────────────────────────────────────
 
+// ponytail: simple TCP-connect probe, polls every 200ms up to 5s.
+// Swap to an app-level probe (e.g. HTTP/Redis PING) when you need to verify
+// the remote service, not just the local listener.
+async fn verify_tunnel_ready(
+    child: &mut tokio::process::Child,
+    local_port: u16,
+    tunnel_type: &str,
+    stop_flag: &Arc<AtomicBool>,
+) -> bool {
+    if tunnel_type == "remote" {
+        // No local probe possible (the bind is on the remote host). With
+        // ExitOnForwardFailure=yes, ssh exits fast if the remote bind fails.
+        // Give it a short window past typical auth + setup.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if stop_flag.load(Ordering::SeqCst) { return false; }
+            if let Ok(Some(_)) = child.try_wait() { return false; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        return child.try_wait().map(|s| s.is_none()).unwrap_or(false);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if stop_flag.load(Ordering::SeqCst) { return false; }
+        if let Ok(Some(_)) = child.try_wait() { return false; }
+        if check_port(local_port).await { return true; }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
 async fn run_loop(
     args: Vec<String>,
+    local_port: u16,
+    tunnel_type: String,
     stop_flag: Arc<AtomicBool>,
     state: Arc<Mutex<TunnelState>>,
 ) {
@@ -456,23 +492,51 @@ async fn run_loop(
             }
         };
 
-        {
-            let mut s = state.lock().unwrap();
-            s.status = if failures == 0 {
-                TunnelStatus::Running
-            } else {
-                TunnelStatus::Reconnecting { failures, backoff }
-            };
-            s.start_time = Some(Instant::now());
-            s.last_error.clear();
-        }
-
         let mut stderr = child.stderr.take().unwrap();
         let stderr_handle = tokio::spawn(async move {
             let mut buf = Vec::new();
             let _ = stderr.read_to_end(&mut buf).await;
             String::from_utf8_lossy(&buf).into_owned()
         });
+
+        // Verify the tunnel is actually usable before flipping to Running.
+        let verified = verify_tunnel_ready(&mut child, local_port, &tunnel_type, &stop_flag).await;
+
+        if !verified || stop_flag.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            let err_text = if stderr_handle.is_finished() {
+                stderr_handle.await.unwrap_or_default()
+            } else {
+                stderr_handle.abort();
+                String::new()
+            };
+
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+
+            failures += 1;
+            let msg = if !err_text.trim().is_empty() {
+                err_text.trim().lines().last().unwrap_or("").to_string()
+            } else {
+                "verify: tunnel not ready".to_string()
+            };
+            {
+                let mut s = state.lock().unwrap();
+                s.status = TunnelStatus::Reconnecting { failures, backoff };
+                s.last_error = msg.chars().take(200).collect();
+            }
+            sleep_if_not_stopped(&stop_flag, backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
+            continue;
+        }
+
+        {
+            let mut s = state.lock().unwrap();
+            s.status = TunnelStatus::Running;
+            s.start_time = Some(Instant::now());
+            s.last_error.clear();
+        }
 
         // Poll child status so we can check stop_flag while running
         let exit_status = loop {

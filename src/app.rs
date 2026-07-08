@@ -6,6 +6,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState},
     Frame,
 };
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,23 @@ pub enum Action {
     DeleteTunnel(usize),
     StartAll,
     StopAll,
+    StartGroup(String),
+    StopGroup(String),
     HealthCheck,
     Quit,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum RowKind {
+    Header(String),
+    Tunnel(usize),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum PendingKey {
+    Idle,
+    AwaitingGroupDigit,
+    AwaitingGroupToggle(usize),
 }
 
 // ── input field ─────────────────────────────────────────────────────
@@ -168,6 +184,7 @@ impl FormScreen {
             "Add Tunnel",
             &TunnelConfig {
                 name: String::new(),
+                group: None,
                 tunnel_type: "local".into(),
                 local_port: 0,
                 ssh_host: String::new(),
@@ -202,6 +219,12 @@ impl FormScreen {
         fields.push(FormField {
             label: "Name".into(),
             input: InputField::new("Name", &c.name),
+            field_type: FieldType::Text,
+        });
+
+        fields.push(FormField {
+            label: "Group".into(),
+            input: InputField::new("Group", c.group.as_deref().unwrap_or("")),
             field_type: FieldType::Text,
         });
 
@@ -328,8 +351,12 @@ impl FormScreen {
         let ssh_port = parse_port("SSH Port", 22)?;
         let remote_port = parse_port("Remote Port", 0)?;
 
+        let group_str = get("Group");
+        let group = if group_str.is_empty() { None } else { Some(group_str) };
+
         Ok(TunnelConfig {
             name,
+            group,
             tunnel_type: get("Type"),
             local_port,
             ssh_host: get("SSH Host"),
@@ -530,9 +557,10 @@ impl HelpScreen {
         let lines = vec![
             ("j / ↓", "Move down"),
             ("k / ↑", "Move up"),
-            ("1", "Start selected tunnel"),
-            ("0", "Stop selected tunnel"),
-            ("r", "Restart selected tunnel"),
+            ("1", "Start selected (tunnel or whole group)"),
+            ("0", "Stop selected (tunnel or whole group)"),
+            ("r", "Restart selected (tunnel or whole group)"),
+            ("Enter", "On group header: expand / collapse"),
             ("a", "Add tunnel (blank form)"),
             ("i", "Import from ~/.ssh/config"),
             ("e", "Edit selected tunnel"),
@@ -541,6 +569,7 @@ impl HelpScreen {
             ("Ctrl+A", "Start all enabled"),
             ("Ctrl+X", "Stop all"),
             ("Ctrl+0", "Stop all"),
+            ("Ctrl+G", "Group chord: Alt+<1..9> then 1/0"),
             ("?", "This help"),
             ("Esc", "Cancel / go back"),
             ("q", "Quit"),
@@ -605,6 +634,9 @@ pub struct App {
     notification: Option<(String, Instant)>,
     pending_actions: Vec<Action>,
     editing_index: Option<usize>,
+    collapsed_groups: HashSet<String>,
+    row_kinds: Vec<RowKind>,
+    pending_key: PendingKey,
 }
 
 impl App {
@@ -619,20 +651,93 @@ impl App {
             notification: None,
             pending_actions: Vec::new(),
             editing_index: None,
+            collapsed_groups: HashSet::new(),
+            row_kinds: Vec::new(),
+            pending_key: PendingKey::Idle,
         }
     }
 
     pub fn selected(&self) -> Option<usize> {
-        let i = self.table_state.selected().unwrap_or(usize::MAX);
-        if i < self.tunnel_count() {
-            Some(i)
+        match self.selected_kind() {
+            Some(RowKind::Tunnel(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn selected_kind(&self) -> Option<RowKind> {
+        let i = self.table_state.selected()?;
+        self.row_kinds.get(i).cloned()
+    }
+
+    fn row_count(&self) -> usize {
+        self.row_kinds.len()
+    }
+
+    fn toggle_group(&mut self, group: &str) {
+        // Default = expanded; track only collapsed ones.
+        if !self.collapsed_groups.remove(group) {
+            self.collapsed_groups.insert(group.to_string());
+        }
+        let keep = self.selected_kind();
+        self.rebuild_row_kinds();
+        self.reselect(keep);
+    }
+
+    // ── group-by-number chord (Ctrl+g, Alt+<n>, 1/0) ────────────────────
+
+    fn alt_digit(key: &crossterm::event::KeyEvent) -> Option<usize> {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if !key.modifiers.contains(KeyModifiers::ALT) {
+            return None;
+        }
+        if let KeyCode::Char(c) = key.code {
+            c.to_digit(10).map(|d| d as usize)
         } else {
             None
         }
     }
 
-    fn tunnel_count(&self) -> usize {
-        self.manager.lock().map(|m| m.tunnels.len()).unwrap_or(0)
+    fn group_name_by_index(&self, idx_1based: usize) -> Option<String> {
+        self.manager
+            .lock()
+            .ok()
+            .and_then(|m| m.groups().get(idx_1based - 1).cloned())
+    }
+
+    fn handle_group_digit(&mut self, digit: usize) {
+        if digit == 0 {
+            self.notify("Group: number must be 1-9");
+            return;
+        }
+        match self.group_name_by_index(digit) {
+            Some(name) => {
+                self.notify(&format!("Group {digit}: {name} (1=start, 0=stop)"));
+                self.pending_key = PendingKey::AwaitingGroupToggle(digit);
+            }
+            None => {
+                self.notify(&format!("No group {digit}"));
+            }
+        }
+    }
+
+    fn dispatch_group_toggle(&mut self, digit: usize, enable: bool) {
+        match self.group_name_by_index(digit) {
+            Some(name) => {
+                let action = if enable {
+                    Action::StartGroup(name.clone())
+                } else {
+                    Action::StopGroup(name.clone())
+                };
+                self.pending_actions.push(action);
+                self.notify(&format!(
+                    "{} group: {name}",
+                    if enable { "Started" } else { "Stopped" }
+                ));
+            }
+            None => {
+                self.notify(&format!("No group {digit}"));
+            }
+        }
     }
 
     fn notify(&mut self, msg: &str) {
@@ -646,13 +751,50 @@ impl App {
     }
 
     pub fn clamp_selection(&mut self) {
-        let n = self.tunnel_count();
+        self.rebuild_row_kinds();
+        let n = self.row_count();
         if n == 0 {
             self.table_state.select(None);
         } else if let Some(sel) = self.table_state.selected() {
             if sel >= n {
                 self.table_state.select(Some(n - 1));
             }
+        }
+    }
+
+    fn rebuild_row_kinds(&mut self) {
+        let groups = self
+            .manager
+            .lock()
+            .map(|m| m.groups())
+            .unwrap_or_default();
+        let mut kinds = Vec::new();
+        for g in &groups {
+            kinds.push(RowKind::Header(g.clone()));
+            if !self.collapsed_groups.contains(g) {
+                let tunnels = self
+                    .manager
+                    .lock()
+                    .map(|m| m.tunnels_in_group(g))
+                    .unwrap_or_default();
+                for i in tunnels {
+                    kinds.push(RowKind::Tunnel(i));
+                }
+            }
+        }
+        self.row_kinds = kinds;
+    }
+
+    fn reselect(&mut self, target: Option<RowKind>) {
+        let new_idx = match target {
+            Some(kind) => self.row_kinds.iter().position(|k| k == &kind),
+            None => None,
+        };
+        if let Some(i) = new_idx {
+            self.table_state.select(Some(i));
+        } else if !self.row_kinds.is_empty() {
+            let cur = self.table_state.selected().unwrap_or(0);
+            self.table_state.select(Some(cur.min(self.row_kinds.len() - 1)));
         }
     }
 
@@ -688,8 +830,39 @@ impl App {
     }
 
     fn handle_normal(&mut self, key: crossterm::event::KeyEvent) -> AppMode {
+        // Drain a pending key sequence first (Ctrl+g → Alt+N → 1/0).
+        match std::mem::replace(&mut self.pending_key, PendingKey::Idle) {
+            PendingKey::AwaitingGroupDigit => {
+                if let Some(digit) = Self::alt_digit(&key) {
+                    self.handle_group_digit(digit);
+                    return AppMode::Normal;
+                }
+                // unmatched → fall through and treat as fresh key
+            }
+            PendingKey::AwaitingGroupToggle(digit) => {
+                match key.code {
+                    crossterm::event::KeyCode::Char('1') => {
+                        self.dispatch_group_toggle(digit, true);
+                        return AppMode::Normal;
+                    }
+                    crossterm::event::KeyCode::Char('0') => {
+                        self.dispatch_group_toggle(digit, false);
+                        return AppMode::Normal;
+                    }
+                    _ => {
+                        // unmatched → fall through
+                    }
+                }
+            }
+            PendingKey::Idle => {}
+        }
+
+        self.handle_normal_key(key)
+    }
+
+    fn handle_normal_key(&mut self, key: crossterm::event::KeyEvent) -> AppMode {
         use crossterm::event::{KeyCode, KeyModifiers};
-        let n = self.tunnel_count();
+        let n = self.row_count();
 
         match key.code {
             KeyCode::Char('q') => {
@@ -713,9 +886,16 @@ impl App {
                 AppMode::Normal
             }
             KeyCode::Char('1') => {
-                if let Some(i) = self.selected() {
-                    self.pending_actions.push(Action::Start(i));
-                    self.notify("Starting tunnel...");
+                match self.selected_kind() {
+                    Some(RowKind::Header(g)) => {
+                        self.pending_actions.push(Action::StartGroup(g.clone()));
+                        self.notify(&format!("Starting group: {g}"));
+                    }
+                    Some(RowKind::Tunnel(i)) => {
+                        self.pending_actions.push(Action::Start(i));
+                        self.notify("Starting tunnel...");
+                    }
+                    None => {}
                 }
                 AppMode::Normal
             }
@@ -725,20 +905,46 @@ impl App {
                 AppMode::Normal
             }
             KeyCode::Char('0') => {
-                if let Some(i) = self.selected() {
-                    self.pending_actions.push(Action::Stop(i));
-                    self.notify("Stopping tunnel...");
+                match self.selected_kind() {
+                    Some(RowKind::Header(g)) => {
+                        self.pending_actions.push(Action::StopGroup(g.clone()));
+                        self.notify(&format!("Stopping group: {g}"));
+                    }
+                    Some(RowKind::Tunnel(i)) => {
+                        self.pending_actions.push(Action::Stop(i));
+                        self.notify("Stopping tunnel...");
+                    }
+                    None => {}
                 }
                 AppMode::Normal
             }
             KeyCode::Char('r') => {
-                if let Some(i) = self.selected() {
-                    self.pending_actions.push(Action::Restart(i));
-                    self.notify("Restarting tunnel...");
+                match self.selected_kind() {
+                    Some(RowKind::Header(g)) => {
+                        self.pending_actions.push(Action::StopGroup(g.clone()));
+                        self.pending_actions.push(Action::StartGroup(g.clone()));
+                        self.notify(&format!("Restarting group: {g}"));
+                    }
+                    Some(RowKind::Tunnel(i)) => {
+                        self.pending_actions.push(Action::Restart(i));
+                        self.notify("Restarting tunnel...");
+                    }
+                    None => {}
+                }
+                AppMode::Normal
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(RowKind::Header(g)) = self.selected_kind() {
+                    self.toggle_group(&g);
                 }
                 AppMode::Normal
             }
             KeyCode::Char('?') => AppMode::Help,
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.pending_key = PendingKey::AwaitingGroupDigit;
+                self.notify("Group: Alt+<1..9> to pick");
+                AppMode::Normal
+            }
             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.pending_actions.push(Action::StartAll);
                 self.notify("Starting all enabled tunnels...");
@@ -879,6 +1085,7 @@ impl App {
                 if let Some(host) = picker.selected_host() {
                     let config = TunnelConfig {
                         name: host.name.clone(),
+                        group: None,
                         tunnel_type: "local".into(),
                         local_port: 0,
                         ssh_host: host.hostname.clone().unwrap_or_default(),
@@ -947,6 +1154,8 @@ impl App {
     }
 
     fn render_table(&mut self, f: &mut Frame, area: Rect) {
+        self.rebuild_row_kinds();
+
         let snapshots: Vec<(TunnelConfig, TunnelStatus, Option<Instant>, String)> = {
             let mgr = self.manager.lock().unwrap();
             (0..mgr.tunnels.len())
@@ -960,6 +1169,23 @@ impl App {
                     (config, status, start, err)
                 })
                 .collect()
+        };
+
+        let group_running = {
+            let mgr = self.manager.lock().unwrap();
+            mgr.groups()
+                .into_iter()
+                .map(|g| {
+                    let (running, total) = mgr.tunnels_in_group(&g).iter().fold((0, 0), |(r, t), i| {
+                        let is_running = matches!(
+                            snapshots.get(*i).map(|(_, s, _, _)| s),
+                            Some(TunnelStatus::Running)
+                        );
+                        (r + if is_running { 1 } else { 0 }, t + 1)
+                    });
+                    (g, running, total)
+                })
+                .collect::<Vec<_>>()
         };
 
         let header = Row::new(vec![
@@ -1005,57 +1231,109 @@ impl App {
             Constraint::Percentage(24),
         ];
 
-        let rows: Vec<Row> = snapshots
+        let empty_snap: (TunnelConfig, TunnelStatus, Option<Instant>, String) = (
+            TunnelConfig {
+                name: String::new(),
+                group: None,
+                tunnel_type: String::new(),
+                local_port: 0,
+                ssh_host: String::new(),
+                ssh_port: 22,
+                ssh_user: String::new(),
+                ssh_key: String::new(),
+                remote_host: String::new(),
+                remote_port: 0,
+                enabled: false,
+            },
+            TunnelStatus::Stopped,
+            None,
+            String::new(),
+        );
+
+        let rows: Vec<Row> = self
+            .row_kinds
             .iter()
-            .map(|(config, status, start, err)| {
-                let symbol = status.symbol();
-                let color = match status {
-                    TunnelStatus::Running => Color::Green,
-                    TunnelStatus::Reconnecting { .. } => Color::Yellow,
-                    TunnelStatus::Stopped => Color::DarkGray,
-                };
+            .map(|kind| match kind {
+                RowKind::Header(g) => {
+                    let expanded = !self.collapsed_groups.contains(g);
+                    let marker = if expanded { "▼" } else { "▶" };
+                    let (running, total) = group_running
+                        .iter()
+                        .find(|(name, _, _)| name == g)
+                        .map(|(_, r, t)| (*r, *t))
+                        .unwrap_or((0, 0));
+                    Row::new(vec![
+                        Cell::from(Span::styled(
+                            marker,
+                            Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                        )),
+                        Cell::from(Span::styled(
+                            format!(" {g}"),
+                            Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                        )),
+                        Cell::from(""),
+                        Cell::from(""),
+                        Cell::from(Span::styled(
+                            format!("{running}/{total} running"),
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                        Cell::from(""),
+                        Cell::from(""),
+                        Cell::from(""),
+                    ])
+                }
+                RowKind::Tunnel(i) => {
+                    let (config, status, start, err) = snapshots.get(*i).unwrap_or(&empty_snap);
 
-                let uptime_str = match start {
-                    Some(t) => {
-                        let elapsed = t.elapsed().as_secs();
-                        if elapsed >= 3600 {
-                            format!("{}h{:02}m", elapsed / 3600, (elapsed % 3600) / 60)
-                        } else if elapsed >= 60 {
-                            format!("{}m{:02}s", elapsed / 60, elapsed % 60)
-                        } else {
-                            format!("{}s", elapsed)
+                    let symbol = status.symbol();
+                    let color = match status {
+                        TunnelStatus::Running => Color::Green,
+                        TunnelStatus::Reconnecting { .. } => Color::Yellow,
+                        TunnelStatus::Stopped => Color::DarkGray,
+                    };
+
+                    let uptime_str = match start {
+                        Some(t) => {
+                            let elapsed = t.elapsed().as_secs();
+                            if elapsed >= 3600 {
+                                format!("{}h{:02}m", elapsed / 3600, (elapsed % 3600) / 60)
+                            } else if elapsed >= 60 {
+                                format!("{}m{:02}s", elapsed / 60, elapsed % 60)
+                            } else {
+                                format!("{}s", elapsed)
+                            }
                         }
-                    }
-                    None => "-".into(),
-                };
+                        None => "-".into(),
+                    };
 
-                let remote = if config.remote_port > 0 {
-                    format!("{}:{}", config.remote_host, config.remote_port)
-                } else {
-                    "-".into()
-                };
+                    let remote = if config.remote_port > 0 {
+                        format!("{}:{}", config.remote_host, config.remote_port)
+                    } else {
+                        "-".into()
+                    };
 
-                let ssh = if config.ssh_user.is_empty() {
-                    config.ssh_host.clone()
-                } else {
-                    format!("{}@{}", config.ssh_user, config.ssh_host)
-                };
+                    let ssh = if config.ssh_user.is_empty() {
+                        config.ssh_host.clone()
+                    } else {
+                        format!("{}@{}", config.ssh_user, config.ssh_host)
+                    };
 
-                let err_display: String = err.chars().take(40).collect();
+                    let err_display: String = err.chars().take(40).collect();
 
-                Row::new(vec![
-                    Cell::from(Span::styled(symbol, Style::default().fg(color))),
-                    Cell::from(config.name.clone()),
-                    Cell::from(Span::styled(
-                        config.tunnel_type.clone(),
-                        Style::default().fg(Color::Cyan),
-                    )),
-                    Cell::from(config.local_port.to_string()),
-                    Cell::from(remote),
-                    Cell::from(ssh),
-                    Cell::from(uptime_str),
-                    Cell::from(Span::styled(err_display, Style::default().fg(Color::Red))),
-                ])
+                    Row::new(vec![
+                        Cell::from(Span::styled(symbol, Style::default().fg(color))),
+                        Cell::from(format!("  {}", config.name)),
+                        Cell::from(Span::styled(
+                            config.tunnel_type.clone(),
+                            Style::default().fg(Color::Cyan),
+                        )),
+                        Cell::from(config.local_port.to_string()),
+                        Cell::from(remote),
+                        Cell::from(ssh),
+                        Cell::from(uptime_str),
+                        Cell::from(Span::styled(err_display, Style::default().fg(Color::Red))),
+                    ])
+                }
             })
             .collect();
 
@@ -1185,6 +1463,18 @@ pub async fn execute_action(action: Action, manager: Arc<Mutex<TunnelManager>>, 
             drop(mgr);
             app.notify("Stopped all tunnels");
         }
+        Action::StartGroup(g) => {
+            let mgr = manager.lock().unwrap();
+            mgr.start_group(&g);
+            drop(mgr);
+            app.notify(&format!("Started group: {g}"));
+        }
+        Action::StopGroup(g) => {
+            let mgr = manager.lock().unwrap();
+            mgr.stop_group(&g);
+            drop(mgr);
+            app.notify(&format!("Stopped group: {g}"));
+        }
         Action::HealthCheck => {
             let results = tunnel::force_health_check(manager.clone()).await;
             let msg: Vec<String> = results
@@ -1209,4 +1499,26 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     Rect::new(x, y, width.min(area.width), height.min(area.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn alt_digit_recognises_alt_number_keys() {
+        let key = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT);
+        assert_eq!(App::alt_digit(&key), Some(3));
+    }
+
+    #[test]
+    fn alt_digit_rejects_non_alt_or_non_digit() {
+        let plain = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE);
+        assert_eq!(App::alt_digit(&plain), None);
+        let alt_letter = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
+        assert_eq!(App::alt_digit(&alt_letter), None);
+        let ctrl_digit = KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL);
+        assert_eq!(App::alt_digit(&ctrl_digit), None);
+    }
 }

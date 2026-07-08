@@ -1,5 +1,6 @@
 tunnels:
   - name: "Example MySQL Tunnel"
+    group: "prod"
     type: local
     local_port: 3307
     ssh_host: "db.example.com"
@@ -11,6 +12,7 @@ tunnels:
     enabled: true
 
   - name: "Example SOCKS Proxy"
+    group: "tools"
     type: dynamic
     local_port: 1080
     ssh_host: "proxy.example.com"

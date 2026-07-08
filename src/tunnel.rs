@@ -15,9 +15,13 @@ const INITIAL_BACKOFF_SECS: u64 = 1;
 
 // ── config / types ──────────────────────────────────────────────────────────
 
+pub const DEFAULT_GROUP: &str = "default";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunnelConfig {
     pub name: String,
+    #[serde(default)]
+    pub group: Option<String>,
     #[serde(rename = "type", default = "default_type")]
     pub tunnel_type: String,
     pub local_port: u16,
@@ -355,6 +359,45 @@ impl TunnelManager {
         }
     }
 
+    // ── groups ─────────────────────────────────────────────────────────
+
+    pub fn group_of(c: &TunnelConfig) -> &str {
+        c.group.as_deref().unwrap_or(DEFAULT_GROUP)
+    }
+
+    pub fn groups(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for t in &self.tunnels {
+            seen.insert(Self::group_of(&t.config).to_string());
+        }
+        seen.into_iter().collect()
+    }
+
+    pub fn tunnels_in_group(&self, group: &str) -> Vec<usize> {
+        self.tunnels
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| Self::group_of(&t.config) == group)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn start_group(&self, group: &str) {
+        for i in self.tunnels_in_group(group) {
+            if let Some(t) = self.tunnels.get(i) {
+                start_tunnel(t);
+            }
+        }
+    }
+
+    pub fn stop_group(&self, group: &str) {
+        for i in self.tunnels_in_group(group) {
+            if let Some(t) = self.tunnels.get(i) {
+                stop_tunnel(t);
+            }
+        }
+    }
+
     // ── snapshot (for UI) ────────────────────────────────────────────────
 
     pub fn snapshot(&self, index: usize) -> Option<(TunnelStatus, Option<Instant>, String)> {
@@ -679,4 +722,37 @@ pub async fn force_health_check(manager: Arc<Mutex<TunnelManager>>) -> Vec<(Stri
         results.push((name, healthy));
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(name: &str, group: Option<&str>) -> TunnelConfig {
+        TunnelConfig {
+            name: name.into(),
+            group: group.map(|s| s.into()),
+            tunnel_type: "local".into(),
+            local_port: 0,
+            ssh_host: "h".into(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            ssh_key: String::new(),
+            remote_host: "localhost".into(),
+            remote_port: 0,
+            enabled: false,
+        }
+    }
+
+    #[test]
+    fn groups_buckets_ungrouped_as_default() {
+        let mut mgr = TunnelManager { tunnels: Vec::new(), config_path: PathBuf::from("/tmp/nope") };
+        mgr.add_tunnel(cfg("a", None));
+        mgr.add_tunnel(cfg("b", Some("prod")));
+        mgr.add_tunnel(cfg("c", Some("prod")));
+        mgr.add_tunnel(cfg("d", None));
+        assert_eq!(mgr.groups(), vec!["default".to_string(), "prod".to_string()]);
+        assert_eq!(mgr.tunnels_in_group("prod"), vec![1, 2]);
+        assert_eq!(mgr.tunnels_in_group("default"), vec![0, 3]);
+    }
 }

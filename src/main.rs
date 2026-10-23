@@ -3,7 +3,7 @@ mod tunnel;
 
 use app::{execute_action, Action, App};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
@@ -38,6 +38,7 @@ fn main() -> anyhow::Result<()> {
     // Terminal setup
     enable_raw_mode()?;
     std::io::stdout().execute(EnterAlternateScreen)?;
+    std::io::stdout().execute(EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
 
     let mut app = App::new(manager.clone());
@@ -46,6 +47,7 @@ fn main() -> anyhow::Result<()> {
 
     // Cleanup
     disable_raw_mode()?;
+    std::io::stdout().execute(DisableMouseCapture)?;
     std::io::stdout().execute(LeaveAlternateScreen)?;
 
     // Stop all tunnels before exit
@@ -78,8 +80,10 @@ fn run_tui(
 
         // Handle input
         if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat {
+            match event::read()? {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
+                {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers == crossterm::event::KeyModifiers::CONTROL
                     {
@@ -87,6 +91,8 @@ fn run_tui(
                     }
                     app.handle_key(key);
                 }
+                Event::Mouse(mouse) => app.handle_mouse(mouse),
+                _ => {}
             }
         }
 

@@ -1497,7 +1497,7 @@ impl App {
                 Constraint::Length(1),
                 Constraint::Min(3),
                 Constraint::Length(1),
-                Constraint::Length(2),
+                Constraint::Length(1),
             ])
             .split(area);
 
@@ -1740,62 +1740,31 @@ impl App {
 
     fn render_action_bar(&mut self, f: &mut Frame, area: Rect) {
         self.action_buttons.clear();
-        if area.width == 0 || area.height < 2 {
+        if area.width == 0 || area.height == 0 {
             return;
         }
 
-        let rows = Layout::default()
-            .direction(ratatui::layout::Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(area);
-        let right = area.x.saturating_add(area.width);
-
-        let mut spans: Vec<Span> = Vec::new();
-        let mut x = area.x.saturating_add(1);
+        let mut buttons: Vec<(&str, ActionButton)> = Vec::new();
         match self.selected_kind() {
             Some(RowKind::Header(_)) => {
-                for (label, button) in [
+                buttons.extend([
                     ("Start", ActionButton::Start),
                     ("Stop", ActionButton::Stop),
                     ("Restart", ActionButton::Restart),
-                ] {
-                    push_action_button(
-                        &mut spans,
-                        &mut self.action_buttons,
-                        &mut x,
-                        right,
-                        rows[0].y,
-                        label,
-                        button,
-                    );
-                }
+                ]);
             }
             Some(RowKind::Tunnel(_)) => {
-                for (label, button) in [
+                buttons.extend([
                     ("Start", ActionButton::Start),
                     ("Stop", ActionButton::Stop),
                     ("Restart", ActionButton::Restart),
                     ("Edit", ActionButton::Edit),
                     ("Delete", ActionButton::Delete),
-                ] {
-                    push_action_button(
-                        &mut spans,
-                        &mut self.action_buttons,
-                        &mut x,
-                        right,
-                        rows[0].y,
-                        label,
-                        button,
-                    );
-                }
+                ]);
             }
             None => {}
         }
-        f.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
-
-        let mut spans: Vec<Span> = Vec::new();
-        let mut x = area.x.saturating_add(1);
-        for (label, button) in [
+        buttons.extend([
             ("Add", ActionButton::Add),
             ("Import", ActionButton::Import),
             ("Start all", ActionButton::StartAll),
@@ -1803,18 +1772,31 @@ impl App {
             ("Health", ActionButton::Health),
             ("Help", ActionButton::Help),
             ("Quit", ActionButton::Quit),
-        ] {
+        ]);
+
+        let available = area.width.saturating_sub(1);
+        let full_width: u16 = buttons
+            .iter()
+            .map(|(label, _)| label.chars().count() as u16 + 3)
+            .sum();
+        let compact = full_width > available;
+
+        let right = area.x.saturating_add(area.width);
+        let mut spans: Vec<Span> = Vec::new();
+        let mut x = area.x.saturating_add(1);
+        for (label, button) in buttons {
             push_action_button(
                 &mut spans,
                 &mut self.action_buttons,
                 &mut x,
                 right,
-                rows[1].y,
+                area.y,
                 label,
+                compact,
                 button,
             );
         }
-        f.render_widget(Paragraph::new(Line::from(spans)), rows[1]);
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn render_status(&self, f: &mut Frame, area: Rect) {
@@ -2015,22 +1997,36 @@ fn push_action_button(
     right: u16,
     row: u16,
     label: &str,
+    compact: bool,
     button: ActionButton,
 ) {
-    let text = format!("[{label}] ");
-    let width = text.chars().count() as u16;
-    if x.saturating_add(width) > right {
-        return;
+    let style = Style::default()
+        .fg(Color::White)
+        .bg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD);
+
+    if compact {
+        let width = label.chars().count() as u16;
+        if x.saturating_add(width) > right {
+            return;
+        }
+        spans.push(Span::styled(label.to_string(), style));
+        rects.push((Rect::new(*x, row, width, 1), button));
+        *x = x.saturating_add(width);
+        if *x < right {
+            spans.push(Span::raw(" "));
+            *x = x.saturating_add(1);
+        }
+    } else {
+        let text = format!("[{label}] ");
+        let width = text.chars().count() as u16;
+        if x.saturating_add(width) > right {
+            return;
+        }
+        spans.push(Span::styled(text, style));
+        rects.push((Rect::new(*x, row, width, 1), button));
+        *x = x.saturating_add(width);
     }
-    spans.push(Span::styled(
-        text,
-        Style::default()
-            .fg(Color::White)
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
-    ));
-    rects.push((Rect::new(*x, row, width, 1), button));
-    *x = x.saturating_add(width);
 }
 
 #[cfg(test)]

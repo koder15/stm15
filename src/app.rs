@@ -1,15 +1,18 @@
+use crate::dialog::{ConfirmKind, ConfirmOutcome, ConfirmScreen, HelpScreen, PickerScreen};
+use crate::form::{FormHit, FormScreen};
 use crate::tunnel::{self, TunnelConfig, TunnelManager, TunnelStatus};
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crate::ui::{self, rect_contains};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-    layout::{Alignment, Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState},
+    layout::Rect,
+    widgets::{ListState, TableState},
     Frame,
 };
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const LOG_CAPACITY: usize = 200;
+const TOAST_TTL: Duration = Duration::from_secs(5);
 
 // ── actions ─────────────────────────────────────────────────────────
 
@@ -28,978 +31,590 @@ pub enum Action {
     Quit,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum ActionButton {
+/// Aksi yang bisa dipicu dari keyboard maupun dari klik pada baris hint.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Command {
     Start,
     Stop,
     Restart,
-    Edit,
-    Delete,
-    Add,
-    Import,
+    Toggle,
     StartAll,
     StopAll,
+    Add,
+    Import,
+    Edit,
+    Delete,
     Health,
+    ToggleLog,
     Help,
     Quit,
+    FocusSidebar,
+    FocusList,
+    StartFilter,
+    ClearFilter,
 }
 
-#[derive(Clone, PartialEq, Debug)]
-enum RowKind {
-    Header(String),
-    Tunnel(usize),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    Sidebar,
+    List,
 }
 
-#[derive(Clone, PartialEq, Debug)]
-enum PendingKey {
-    Idle,
-    AwaitingGroupDigit,
-    AwaitingGroupToggle(usize),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BottomPane {
+    Detail,
+    Log,
 }
 
-// ── input field ─────────────────────────────────────────────────────
-
-#[derive(Clone)]
-struct InputField {
-    label: String,
-    buffer: String,
-    cursor: usize,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogLevel {
+    Info,
+    Success,
+    Warn,
+    Error,
 }
 
-impl InputField {
-    fn new(label: &str, value: &str) -> Self {
-        InputField {
-            label: label.to_string(),
-            buffer: value.to_string(),
-            cursor: value.len(),
-        }
-    }
-
-    fn handle_key(&mut self, c: char) {
-        self.buffer.insert(self.cursor, c);
-        self.cursor += 1;
-    }
-
-    fn backspace(&mut self) {
-        if self.cursor > 0 {
-            self.cursor -= 1;
-            self.buffer.remove(self.cursor);
-        }
-    }
-
-    fn delete(&mut self) {
-        if self.cursor < self.buffer.len() {
-            self.buffer.remove(self.cursor);
-        }
-    }
-
-    fn cursor_left(&mut self) {
-        if self.cursor > 0 {
-            self.cursor -= 1;
-        }
-    }
-
-    fn cursor_right(&mut self) {
-        if self.cursor < self.buffer.len() {
-            self.cursor += 1;
-        }
-    }
-
-    fn home(&mut self) {
-        self.cursor = 0;
-    }
-
-    fn end(&mut self) {
-        self.cursor = self.buffer.len();
-    }
-
-    fn render(&self, width: u16, active: bool) -> Line<'static> {
-        let style = if active {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::REVERSED)
-        } else {
-            Style::default().fg(Color::White)
-        };
-
-        let label = format!("{:>14}: ", self.label);
-        let visible_width = width.saturating_sub(label.len() as u16 + 2);
-        if visible_width == 0 {
-            return Line::from(vec![
-                Span::styled(label, style),
-                Span::styled("…", Style::default().fg(Color::DarkGray)),
-            ]);
-        }
-
-        let start = if self.cursor as u16 >= visible_width {
-            self.cursor.saturating_sub(visible_width as usize - 1)
-        } else {
-            0
-        };
-        let end = (start + visible_width as usize).min(self.buffer.len());
-        let display = &self.buffer[start..end];
-        let rel_cursor = self.cursor.saturating_sub(start);
-
-        let mut spans: Vec<Span> = vec![Span::styled(label, style)];
-
-        if display.is_empty() {
-            spans.push(Span::styled(" ", style));
-        } else {
-            for (i, ch) in display.chars().enumerate() {
-                let cs = if active && i == rel_cursor {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    style
-                };
-                spans.push(Span::styled(ch.to_string(), cs));
-            }
-        }
-
-        // If cursor is at end of buffer beyond visible range
-        if active && self.cursor >= start + visible_width as usize {
-            spans.push(Span::styled(
-                " ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-
-        Line::from(spans)
-    }
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub at: Instant,
+    pub level: LogLevel,
+    pub message: String,
 }
 
-// ── form screen ──────────────────────────────────────────────────────
-
-#[derive(PartialEq, Clone)]
-enum FieldType {
-    Text,
-    Select { options: Vec<String>, index: usize },
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub at: Instant,
+    pub level: LogLevel,
+    pub message: String,
 }
 
 #[derive(Clone)]
-struct FormField {
-    label: String,
-    input: InputField,
-    field_type: FieldType,
+pub struct TunnelSnapshot {
+    pub config: TunnelConfig,
+    pub status: TunnelStatus,
+    pub started: Option<Instant>,
+    pub error: String,
+    pub ssh_args: Vec<String>,
 }
 
-#[derive(Clone)]
-struct FormScreen {
-    title: String,
-    fields: Vec<FormField>,
-    active: usize,
-    field_rects: Vec<Rect>,
-    save_rect: Rect,
-    cancel_rect: Rect,
-}
-
-impl FormScreen {
-    fn new_add() -> Self {
-        Self::from_config(
-            "Add Tunnel",
-            &TunnelConfig {
-                name: String::new(),
-                group: None,
-                tunnel_type: "local".into(),
-                local_port: 0,
-                ssh_host: String::new(),
-                ssh_port: 22,
-                ssh_user: String::new(),
-                ssh_key: String::new(),
-                remote_host: "localhost".into(),
-                remote_port: 0,
-                enabled: true,
-            },
+impl TunnelSnapshot {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            TunnelStatus::Running | TunnelStatus::Reconnecting { .. }
         )
     }
 
-    fn new_edit(config: &TunnelConfig) -> Self {
-        Self::from_config("Edit Tunnel", config)
+    pub fn group(&self) -> &str {
+        TunnelManager::group_of(&self.config)
     }
 
-    fn from_config(title: &str, c: &TunnelConfig) -> Self {
-        let build_select = |opts: Vec<String>, current: &str| {
-            (opts.clone(), {
-                let idx = opts.iter().position(|o| o == current).unwrap_or(0);
-                (idx, InputField::new("", &opts[idx]))
-            })
-        };
-
-        let (type_opts, (type_idx, type_input)) = build_select(
-            vec!["local".into(), "remote".into(), "dynamic".into()],
-            &c.tunnel_type,
-        );
-
-        let (en_opts, (en_idx, en_input)) = build_select(
-            vec!["true".into(), "false".into()],
-            if c.enabled { "true" } else { "false" },
-        );
-
-        let mut fields = Vec::new();
-
-        fields.push(FormField {
-            label: "Name".into(),
-            input: InputField::new("Name", &c.name),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "Group".into(),
-            input: InputField::new("Group", c.group.as_deref().unwrap_or("")),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "Type".into(),
-            input: type_input,
-            field_type: FieldType::Select {
-                options: type_opts,
-                index: type_idx,
-            },
-        });
-
-        fields.push(FormField {
-            label: "Local Port".into(),
-            input: InputField::new(
-                "Local Port",
-                &if c.local_port > 0 {
-                    c.local_port.to_string()
-                } else {
-                    String::new()
-                },
-            ),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "SSH Host".into(),
-            input: InputField::new("SSH Host", &c.ssh_host),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "SSH Port".into(),
-            input: InputField::new("SSH Port", &c.ssh_port.to_string()),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "SSH User".into(),
-            input: InputField::new("SSH User", &c.ssh_user),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "SSH Key".into(),
-            input: InputField::new("SSH Key", &c.ssh_key),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "Remote Host".into(),
-            input: InputField::new("Remote Host", &c.remote_host),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "Remote Port".into(),
-            input: InputField::new(
-                "Remote Port",
-                &if c.remote_port > 0 {
-                    c.remote_port.to_string()
-                } else {
-                    String::new()
-                },
-            ),
-            field_type: FieldType::Text,
-        });
-
-        fields.push(FormField {
-            label: "Auto-start".into(),
-            input: en_input,
-            field_type: FieldType::Select {
-                options: en_opts,
-                index: en_idx,
-            },
-        });
-
-        FormScreen {
-            title: title.to_string(),
-            fields,
-            active: 0,
-            field_rects: Vec::new(),
-            save_rect: Rect::new(0, 0, 0, 0),
-            cancel_rect: Rect::new(0, 0, 0, 0),
+    pub fn type_tag(&self) -> &'static str {
+        match self.config.tunnel_type.as_str() {
+            "local" => "L",
+            "remote" => "R",
+            "dynamic" => "D",
+            _ => "?",
         }
     }
 
-    fn handle_key(&mut self, c: char) {
-        let field = &mut self.fields[self.active];
-        field.input.handle_key(c);
-        if let FieldType::Select { options, index } = &mut field.field_type {
-            *index = options
-                .iter()
-                .position(|o| o == &field.input.buffer)
-                .unwrap_or(*index);
-        }
-    }
-
-    fn cycle_select(&mut self, forward: bool) {
-        let field = &mut self.fields[self.active];
-        if let FieldType::Select { options, index } = &mut field.field_type {
-            if forward {
-                *index = (*index + 1) % options.len();
-            } else {
-                *index = (*index + options.len() - 1) % options.len();
+    /// Ringkasan forwarding: `L 3307 → localhost:3306`, `D 1080`, dst.
+    pub fn forward(&self) -> String {
+        let c = &self.config;
+        match c.tunnel_type.as_str() {
+            "dynamic" => format!("D {}", c.local_port),
+            "local" | "remote" => {
+                let tag = self.type_tag();
+                if c.remote_port > 0 {
+                    format!("{tag} {} → {}:{}", c.local_port, c.remote_host, c.remote_port)
+                } else {
+                    format!("{tag} {} → {}", c.local_port, c.remote_host)
+                }
             }
-            field.input.buffer = options[*index].clone();
-            field.input.cursor = field.input.buffer.len();
+            other => format!("{other} {}", c.local_port),
         }
     }
 
-    fn next_field(&mut self) {
-        self.active = (self.active + 1) % self.fields.len();
-    }
-
-    fn prev_field(&mut self) {
-        self.active = (self.active + self.fields.len() - 1) % self.fields.len();
-    }
-
-    fn to_config(&self) -> Result<TunnelConfig, String> {
-        let get = |label: &str| -> String {
-            self.fields
-                .iter()
-                .find(|f| f.label == label)
-                .map(|f| f.input.buffer.clone())
-                .unwrap_or_default()
+    pub fn ssh_target(&self) -> String {
+        let c = &self.config;
+        let mut s = if c.ssh_user.is_empty() {
+            c.ssh_host.clone()
+        } else {
+            format!("{}@{}", c.ssh_user, c.ssh_host)
         };
-        let parse_port = |label: &str, default: u16| -> Result<u16, String> {
-            let s = get(label);
-            if s.is_empty() {
-                return Ok(default);
+        if c.ssh_port != 22 {
+            s.push_str(&format!(":{}", c.ssh_port));
+        }
+        s
+    }
+
+    pub fn uptime(&self) -> String {
+        match self.started {
+            Some(t) => format_duration(t.elapsed()),
+            None => "—".into(),
+        }
+    }
+
+    /// Label status ringkas untuk kolom State.
+    pub fn state_label(&self) -> String {
+        match &self.status {
+            TunnelStatus::Running => format!("running {}", self.uptime()),
+            TunnelStatus::Reconnecting { failures, backoff } => {
+                format!("retry {failures} · {backoff}s")
             }
-            s.parse::<u16>()
-                .map_err(|_| format!("{label}: must be 1–65535"))
-        };
-
-        let name = get("Name");
-        if name.is_empty() {
-            return Err("Name is required".into());
-        }
-        let local_port = parse_port("Local Port", 0)?;
-        let ssh_port = parse_port("SSH Port", 22)?;
-        let remote_port = parse_port("Remote Port", 0)?;
-
-        let group_str = get("Group");
-        let group = if group_str.is_empty() {
-            None
-        } else {
-            Some(group_str)
-        };
-
-        Ok(TunnelConfig {
-            name,
-            group,
-            tunnel_type: get("Type"),
-            local_port,
-            ssh_host: get("SSH Host"),
-            ssh_port,
-            ssh_user: get("SSH User"),
-            ssh_key: get("SSH Key"),
-            remote_host: get("Remote Host"),
-            remote_port,
-            enabled: get("Auto-start") == "true",
-        })
-    }
-
-    fn render(&mut self, area: Rect, f: &mut Frame) {
-        let width = area.width.saturating_sub(4);
-        let content_height = self.fields.len() as u16 + 2;
-        let popup_height = content_height + 3;
-        let popup_width = width.min(56);
-
-        let popup_area = centered_rect(area, popup_width, popup_height);
-        f.render_widget(Clear, popup_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(self.title.clone())
-            .title_alignment(Alignment::Center)
-            .style(Style::default().fg(Color::Cyan));
-        let inner = block.inner(popup_area);
-
-        self.field_rects = (0..self.fields.len())
-            .map(|i| Rect::new(inner.x, inner.y.saturating_add(i as u16), inner.width, 1))
-            .collect();
-
-        let rows: Vec<Line> = self
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(i, field)| field.input.render(inner.width, i == self.active))
-            .collect();
-
-        f.render_widget(Paragraph::new(ratatui::text::Text::from(rows)), inner);
-
-        let button_y = inner.y.saturating_add(self.fields.len() as u16);
-        let save = Span::styled(
-            " [ Save ] ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        );
-        let cancel = Span::styled(
-            " [ Cancel ] ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Red)
-                .add_modifier(Modifier::BOLD),
-        );
-        let button_width = 24;
-        let button_x = inner
-            .x
-            .saturating_add(inner.width.saturating_sub(button_width) / 2);
-        self.save_rect = Rect::new(button_x, button_y, 10, 1);
-        self.cancel_rect = Rect::new(button_x.saturating_add(12), button_y, 12, 1);
-        f.render_widget(
-            Paragraph::new(Line::from(vec![save, Span::raw("  "), cancel]))
-                .alignment(Alignment::Center),
-            Rect::new(inner.x, button_y, inner.width, 1),
-        );
-
-        f.render_widget(block, popup_area);
-
-        let help = Span::styled(
-            "Tab/Up/Dn: next  |  Space: toggle  |  Enter: save  |  Esc: cancel",
-            Style::default().fg(Color::DarkGray),
-        );
-        f.render_widget(
-            Paragraph::new(Line::from(help)).alignment(Alignment::Center),
-            Rect::new(
-                popup_area.x + 1,
-                popup_area.y + popup_height - 1,
-                popup_area.width.saturating_sub(2),
-                1,
-            ),
-        );
-    }
-}
-
-// ── picker (host selector) ──────────────────────────────────────────
-
-#[derive(Clone)]
-struct PickerScreen {
-    items: Vec<(String, crate::tunnel::SshHost)>,
-    selected: usize,
-    inner: Rect,
-}
-
-impl PickerScreen {
-    fn from_ssh_config() -> Self {
-        let hosts = crate::tunnel::parse_ssh_config();
-        let items: Vec<_> = hosts
-            .into_iter()
-            .map(|h| {
-                let desc = if let Some(ref hostname) = h.hostname {
-                    if let Some(ref user) = h.user {
-                        format!("{}  →  {}@{}:{}", h.name, user, hostname, h.port)
-                    } else {
-                        format!("{}  →  {}:{}", h.name, hostname, h.port)
-                    }
-                } else {
-                    h.name.clone()
-                };
-                (desc, h)
-            })
-            .collect();
-        PickerScreen {
-            items,
-            selected: 0,
-            inner: Rect::new(0, 0, 0, 0),
+            TunnelStatus::Stopped => "stopped".into(),
         }
     }
 
-    fn selected_host(&self) -> Option<&crate::tunnel::SshHost> {
-        self.items.get(self.selected).map(|(_, h)| h)
+    pub fn ssh_command(&self) -> String {
+        format!("ssh {}", self.ssh_args.join(" "))
     }
 
-    fn selected_form(&self) -> Option<FormScreen> {
-        self.selected_host().map(|host| {
-            FormScreen::new_edit(&TunnelConfig {
-                name: host.name.clone(),
-                group: None,
-                tunnel_type: "local".into(),
-                local_port: 0,
-                ssh_host: host.hostname.clone().unwrap_or_default(),
-                ssh_port: host.port,
-                ssh_user: host.user.clone().unwrap_or_default(),
-                ssh_key: host.identity_file.clone().unwrap_or_default(),
-                remote_host: "localhost".into(),
-                remote_port: 0,
-                enabled: true,
-            })
-        })
-    }
-
-    fn up(&mut self) {
-        if !self.items.is_empty() {
-            self.selected = (self.selected + self.items.len() - 1) % self.items.len();
-        }
-    }
-
-    fn down(&mut self) {
-        if !self.items.is_empty() {
-            self.selected = (self.selected + 1) % self.items.len();
-        }
-    }
-
-    fn render(&mut self, area: Rect, f: &mut Frame) {
-        let h = (self.items.len() as u16).min(area.height.saturating_sub(4)) + 4;
-        let popup = centered_rect(area, 60.min(area.width), h);
-        f.render_widget(Clear, popup);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" Import from SSH config ")
-            .title_alignment(Alignment::Center)
-            .style(Style::default().fg(Color::Cyan));
-        let inner = block.inner(popup);
-        self.inner = inner;
-
-        let lines: Vec<Line> = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, (desc, _))| {
-                let style = if i == self.selected {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                Line::from(Span::styled(format!(" {} ", desc), style))
-            })
-            .collect();
-
-        if lines.is_empty() {
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    " No hosts found in ~/.ssh/config ",
-                    Style::default().fg(Color::DarkGray),
-                ))),
-                inner,
-            );
-        } else {
-            f.render_widget(Paragraph::new(ratatui::text::Text::from(lines)), inner);
-        }
-        f.render_widget(block, popup);
-
-        let help = Span::styled(
-            " j/k: navigate  |  Click/Enter: select  |  Esc: cancel ",
-            Style::default().fg(Color::DarkGray),
-        );
-        f.render_widget(
-            Paragraph::new(Line::from(help)).alignment(Alignment::Center),
-            Rect::new(
-                popup.x + 1,
-                popup.y + popup.height - 1,
-                popup.width.saturating_sub(2),
-                1,
-            ),
-        );
-    }
-}
-
-// ── confirm screen ──────────────────────────────────────────────────
-
-pub struct ConfirmScreen {
-    message: String,
-    yes_rect: Rect,
-    no_rect: Rect,
-}
-
-impl ConfirmScreen {
-    pub fn new(message: &str) -> Self {
-        ConfirmScreen {
-            message: message.to_string(),
-            yes_rect: Rect::new(0, 0, 0, 0),
-            no_rect: Rect::new(0, 0, 0, 0),
-        }
-    }
-
-    fn render(&mut self, area: Rect, f: &mut Frame) {
-        let popup_area = centered_rect(area, 42, 6);
-        f.render_widget(Clear, popup_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .style(Style::default().fg(Color::Yellow));
-        let inner = block.inner(popup_area);
-
-        let msg = Paragraph::new(self.message.clone())
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(Color::White));
-        f.render_widget(msg, Rect::new(inner.x, inner.y, inner.width, 2));
-
-        let start_x = inner.x.saturating_add(inner.width.saturating_sub(15) / 2);
-        self.yes_rect = Rect::new(start_x, inner.y + 2, 7, 1);
-        self.no_rect = Rect::new(start_x.saturating_add(9), inner.y + 2, 6, 1);
-
-        let help = Paragraph::new(Line::from(vec![
-            Span::styled(
-                " [Y]es ",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " [N]o ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]))
-        .alignment(Alignment::Center);
-        f.render_widget(help, Rect::new(inner.x, inner.y + 2, inner.width, 1));
-
-        f.render_widget(block, popup_area);
-    }
-}
-
-// ── help screen ─────────────────────────────────────────────────────
-
-struct HelpScreen;
-
-impl HelpScreen {
-    fn render(&self, area: Rect, f: &mut Frame) {
-        let lines = vec![
-            ("j / ↓", "Move down"),
-            ("k / ↑", "Move up"),
-            ("1", "Start selected (tunnel or whole group)"),
-            ("0", "Stop selected (tunnel or whole group)"),
-            ("r", "Restart selected (tunnel or whole group)"),
-            ("Enter", "On group header: expand / collapse"),
-            ("a", "Add tunnel (blank form)"),
-            ("i", "Import from ~/.ssh/config"),
-            ("e", "Edit selected tunnel"),
-            ("d", "Delete selected tunnel"),
-            ("h", "Health check all running"),
-            ("Ctrl+A", "Start all enabled"),
-            ("Ctrl+X", "Stop all"),
-            ("Ctrl+0", "Stop all"),
-            ("Ctrl+G", "Group chord: Alt+<1..9> then 1/0"),
-            ("?", "This help"),
-            ("Esc", "Cancel / go back"),
-            ("q", "Quit"),
-            ("Mouse", "Click row/status/marker/footer"),
-            ("Mouse", "Wheel scroll; click popup buttons"),
+    /// Cocok dengan kata kunci filter (nama, host, user, grup, tipe, port).
+    pub fn matches(&self, needle: &str) -> bool {
+        let c = &self.config;
+        // Tipe sengaja tidak ikut disaring: kata seperti "local" memuat
+        // substring umum ("ca") yang membuat hasil filter mengejutkan.
+        let haystacks = [
+            c.name.as_str(),
+            c.ssh_host.as_str(),
+            c.ssh_user.as_str(),
+            self.group(),
         ];
-
-        let h = lines.len() as u16 + 4;
-        let w: u16 = 54;
-        let popup = centered_rect(area, w, h);
-        f.render_widget(Clear, popup);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" Help ")
-            .title_alignment(Alignment::Center)
-            .style(Style::default().fg(Color::Cyan));
-        let inner = block.inner(popup);
-
-        let text: Vec<Line> = lines
+        haystacks
             .iter()
-            .map(|(key, desc)| {
-                Line::from(vec![
-                    Span::styled(
-                        format!(" {:>7} ", key),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(desc.to_string(), Style::default().fg(Color::White)),
-                ])
-            })
-            .collect();
+            .any(|h| h.to_lowercase().contains(needle))
+            || c.local_port.to_string().contains(needle)
+    }
+}
 
-        f.render_widget(Paragraph::new(ratatui::text::Text::from(text)), inner);
-        f.render_widget(block, popup);
-
-        let dismiss = Span::styled(
-            " Press any key or click to close ",
-            Style::default().fg(Color::DarkGray),
-        );
-        f.render_widget(
-            Paragraph::new(Line::from(dismiss)).alignment(Alignment::Center),
-            Rect::new(
-                popup.x + 1,
-                popup.y + popup.height - 1,
-                popup.width.saturating_sub(2),
-                1,
-            ),
-        );
+pub fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
 // ── app ─────────────────────────────────────────────────────────────
 
-enum AppMode {
+pub(crate) enum AppMode {
     Normal,
     Form(FormScreen),
     Confirm(ConfirmScreen),
     Picker(PickerScreen),
-    Help,
+    Help(HelpScreen),
 }
 
 pub struct App {
-    pub manager: Arc<Mutex<TunnelManager>>,
-    table_state: TableState,
-    mode: AppMode,
-    notification: Option<(String, Instant)>,
-    pending_actions: Vec<Action>,
+    manager: Arc<Mutex<TunnelManager>>,
+    pub(crate) mode: AppMode,
+    pub(crate) focus: Focus,
+    pub(crate) bottom: BottomPane,
+    pub(crate) group_state: ListState,
+    pub(crate) list_state: TableState,
+    pub(crate) filter: String,
+    pub(crate) filter_editing: bool,
+    pub(crate) log: Vec<LogEntry>,
+    pub(crate) toast: Option<Toast>,
+    pub(crate) groups: Vec<String>,
+    pub(crate) snapshots: Vec<TunnelSnapshot>,
+    pub(crate) visible: Vec<usize>,
+    pending: Vec<Action>,
     editing_index: Option<usize>,
-    collapsed_groups: HashSet<String>,
-    row_kinds: Vec<RowKind>,
-    pending_key: PendingKey,
-    table_inner: Rect,
-    action_buttons: Vec<(Rect, ActionButton)>,
+    // Rect hasil render untuk hit-testing mouse.
+    pub(crate) sidebar_rect: Rect,
+    pub(crate) list_rect: Rect,
+    pub(crate) list_page: usize,
+    pub(crate) hint_rects: Vec<(Rect, Command)>,
 }
 
 impl App {
     pub fn new(manager: Arc<Mutex<TunnelManager>>) -> Self {
-        let mut table_state = TableState::default();
-        table_state.select(Some(0));
+        let mut group_state = ListState::default();
+        group_state.select(Some(0));
+        let mut list_state = TableState::default();
+        list_state.select(Some(0));
 
-        App {
+        let mut app = App {
             manager,
-            table_state,
             mode: AppMode::Normal,
-            notification: None,
-            pending_actions: Vec::new(),
+            focus: Focus::List,
+            bottom: BottomPane::Detail,
+            group_state,
+            list_state,
+            filter: String::new(),
+            filter_editing: false,
+            log: Vec::new(),
+            toast: None,
+            groups: Vec::new(),
+            snapshots: Vec::new(),
+            visible: Vec::new(),
+            pending: Vec::new(),
             editing_index: None,
-            collapsed_groups: HashSet::new(),
-            row_kinds: Vec::new(),
-            pending_key: PendingKey::Idle,
-            table_inner: Rect::new(0, 0, 0, 0),
-            action_buttons: Vec::new(),
+            sidebar_rect: Rect::new(0, 0, 0, 0),
+            list_rect: Rect::new(0, 0, 0, 0),
+            list_page: 1,
+            hint_rects: Vec::new(),
+        };
+        app.refresh();
+        app
+    }
+
+    // ── data ────────────────────────────────────────────────────────
+
+    /// Ambil snapshot terbaru dari manager (satu kali lock) lalu hitung
+    /// ulang baris yang terlihat.
+    pub fn refresh(&mut self) {
+        let prev_tunnel = self.selected_tunnel_index();
+
+        let (groups, snapshots) = {
+            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            let groups = mgr.groups();
+            let snapshots: Vec<TunnelSnapshot> = mgr
+                .tunnels
+                .iter()
+                .map(|t| {
+                    let (status, started, error) = t.snapshot();
+                    TunnelSnapshot {
+                        config: t.config.clone(),
+                        status,
+                        started,
+                        error,
+                        ssh_args: t.ssh_args(),
+                    }
+                })
+                .collect();
+            (groups, snapshots)
+        };
+
+        self.groups = groups;
+        self.snapshots = snapshots;
+
+        // Clamp pilihan grup: indeks 0 = "All", 1..=groups.len() = grup.
+        let max = self.groups.len();
+        let clamped = match self.group_state.selected() {
+            Some(i) if i <= max => i,
+            Some(_) => max,
+            None => 0,
+        };
+        self.group_state.select(Some(clamped));
+
+        self.rebuild_visible(prev_tunnel);
+    }
+
+    fn rebuild_visible(&mut self, prev_tunnel: Option<usize>) {
+        let group = self.selected_group_name().map(|s| s.to_string());
+        let needle = self.filter.trim().to_lowercase();
+
+        let mut visible = Vec::new();
+        for (i, snap) in self.snapshots.iter().enumerate() {
+            if let Some(g) = &group {
+                if snap.group() != g.as_str() {
+                    continue;
+                }
+            }
+            if !needle.is_empty() && !snap.matches(&needle) {
+                continue;
+            }
+            visible.push(i);
         }
+        self.visible = visible;
+
+        let pos = prev_tunnel
+            .and_then(|t| self.visible.iter().position(|i| *i == t))
+            .or(if self.visible.is_empty() { None } else { Some(0) });
+        self.list_state.select(pos);
     }
 
-    pub fn selected(&self) -> Option<usize> {
-        match self.selected_kind() {
-            Some(RowKind::Tunnel(i)) => Some(i),
-            _ => None,
-        }
-    }
-
-    fn selected_kind(&self) -> Option<RowKind> {
-        let i = self.table_state.selected()?;
-        self.row_kinds.get(i).cloned()
-    }
-
-    fn row_count(&self) -> usize {
-        self.row_kinds.len()
-    }
-
-    fn toggle_group(&mut self, group: &str) {
-        // Default = expanded; track only collapsed ones.
-        if !self.collapsed_groups.remove(group) {
-            self.collapsed_groups.insert(group.to_string());
-        }
-        let keep = self.selected_kind();
-        self.rebuild_row_kinds();
-        self.reselect(keep);
-    }
-
-    // ── group-by-number chord (Ctrl+g, Alt+<n>, 1/0) ────────────────────
-
-    fn alt_digit(key: &crossterm::event::KeyEvent) -> Option<usize> {
-        use crossterm::event::{KeyCode, KeyModifiers};
-        if !key.modifiers.contains(KeyModifiers::ALT) {
-            return None;
-        }
-        if let KeyCode::Char(c) = key.code {
-            c.to_digit(10).map(|d| d as usize)
-        } else {
+    /// `None` berarti entri "All" yang terpilih.
+    pub fn selected_group_name(&self) -> Option<&str> {
+        let i = self.group_state.selected()?;
+        if i == 0 {
             None
+        } else {
+            self.groups.get(i - 1).map(|s| s.as_str())
         }
     }
 
-    fn group_name_by_index(&self, idx_1based: usize) -> Option<String> {
-        self.manager
-            .lock()
-            .ok()
-            .and_then(|m| m.groups().get(idx_1based - 1).cloned())
+    pub fn selected_tunnel_index(&self) -> Option<usize> {
+        let row = self.list_state.selected()?;
+        self.visible.get(row).copied()
     }
 
-    fn handle_group_digit(&mut self, digit: usize) {
-        if digit == 0 {
-            self.notify("Group: number must be 1-9");
-            return;
-        }
-        match self.group_name_by_index(digit) {
-            Some(name) => {
-                self.notify(&format!("Group {digit}: {name} (1=start, 0=stop)"));
-                self.pending_key = PendingKey::AwaitingGroupToggle(digit);
-            }
-            None => {
-                self.notify(&format!("No group {digit}"));
-            }
-        }
+    pub fn selected_snapshot(&self) -> Option<&TunnelSnapshot> {
+        self.selected_tunnel_index()
+            .and_then(|i| self.snapshots.get(i))
     }
 
-    fn dispatch_group_toggle(&mut self, digit: usize, enable: bool) {
-        match self.group_name_by_index(digit) {
-            Some(name) => {
-                let action = if enable {
-                    Action::StartGroup(name.clone())
-                } else {
-                    Action::StopGroup(name.clone())
-                };
-                self.pending_actions.push(action);
-                self.notify(&format!(
-                    "{} group: {name}",
-                    if enable { "Started" } else { "Stopped" }
-                ));
+    pub fn group_counts(&self, group: Option<&str>) -> (usize, usize) {
+        let mut running = 0;
+        let mut total = 0;
+        for snap in &self.snapshots {
+            if group.is_some_and(|g| snap.group() != g) {
+                continue;
             }
-            None => {
-                self.notify(&format!("No group {digit}"));
+            total += 1;
+            if matches!(snap.status, TunnelStatus::Running) {
+                running += 1;
             }
+        }
+        (running, total)
+    }
+
+    // ── notifikasi & log ────────────────────────────────────────────
+
+    pub fn log_only(&mut self, level: LogLevel, msg: &str) {
+        self.log.push(LogEntry {
+            at: Instant::now(),
+            level,
+            message: msg.to_string(),
+        });
+        if self.log.len() > LOG_CAPACITY {
+            let excess = self.log.len() - LOG_CAPACITY;
+            self.log.drain(..excess);
         }
     }
 
-    fn notify(&mut self, msg: &str) {
-        self.notification = Some((msg.to_string(), Instant::now()));
+    pub fn notify(&mut self, level: LogLevel, msg: &str) {
+        self.log_only(level, msg);
+        self.toast = Some(Toast {
+            at: Instant::now(),
+            level,
+            message: msg.to_string(),
+        });
+    }
+
+    pub fn expire_toast(&mut self) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.at.elapsed() > TOAST_TTL)
+        {
+            self.toast = None;
+        }
     }
 
     pub fn take_actions(&mut self) -> Vec<Action> {
-        let mut actions = Vec::new();
-        std::mem::swap(&mut actions, &mut self.pending_actions);
-        actions
+        std::mem::take(&mut self.pending)
     }
 
     pub fn clamp_selection(&mut self) {
-        self.rebuild_row_kinds();
-        let n = self.row_count();
-        if n == 0 {
-            self.table_state.select(None);
-        } else if let Some(sel) = self.table_state.selected() {
-            if sel >= n {
-                self.table_state.select(Some(n - 1));
+        self.refresh();
+    }
+
+    /// Arahkan pilihan ke tunnel tertentu (dipakai setelah tambah/edit).
+    pub fn focus_tunnel(&mut self, idx: usize) {
+        self.refresh();
+        if !self.visible.contains(&idx) && !self.filter.is_empty() {
+            self.filter.clear();
+            self.refresh();
+        }
+        if !self.visible.contains(&idx) {
+            if let Some(snap) = self.snapshots.get(idx) {
+                let group = snap.group().to_string();
+                let pos = self
+                    .groups
+                    .iter()
+                    .position(|g| *g == group)
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                self.group_state.select(Some(pos));
+                self.refresh();
             }
+        }
+        if let Some(pos) = self.visible.iter().position(|i| *i == idx) {
+            self.list_state.select(Some(pos));
+            self.focus = Focus::List;
         }
     }
 
-    fn rebuild_row_kinds(&mut self) {
-        let groups = self.manager.lock().map(|m| m.groups()).unwrap_or_default();
-        let mut kinds = Vec::new();
-        for g in &groups {
-            kinds.push(RowKind::Header(g.clone()));
-            if !self.collapsed_groups.contains(g) {
-                let tunnels = self
-                    .manager
-                    .lock()
-                    .map(|m| m.tunnels_in_group(g))
-                    .unwrap_or_default();
-                for i in tunnels {
-                    kinds.push(RowKind::Tunnel(i));
+    // ── navigasi ────────────────────────────────────────────────────
+
+    pub fn set_focus(&mut self, focus: Focus) {
+        self.focus = focus;
+    }
+
+    pub fn toggle_focus(&mut self) {
+        self.focus = match self.focus {
+            Focus::Sidebar => Focus::List,
+            Focus::List => Focus::Sidebar,
+        };
+    }
+
+    fn move_in_focus(&mut self, down: bool, amount: usize) {
+        match self.focus {
+            Focus::Sidebar => {
+                let len = self.groups.len() + 1;
+                let cur = self.group_state.selected().unwrap_or(0);
+                let next = if down {
+                    (cur + amount.max(1)).min(len - 1)
+                } else {
+                    cur.saturating_sub(amount.max(1))
+                };
+                if next != cur {
+                    self.group_state.select(Some(next));
+                    self.rebuild_visible(None);
                 }
             }
-        }
-        self.row_kinds = kinds;
-    }
-
-    fn reselect(&mut self, target: Option<RowKind>) {
-        let new_idx = match target {
-            Some(kind) => self.row_kinds.iter().position(|k| k == &kind),
-            None => None,
-        };
-        if let Some(i) = new_idx {
-            self.table_state.select(Some(i));
-        } else if !self.row_kinds.is_empty() {
-            let cur = self.table_state.selected().unwrap_or(0);
-            self.table_state
-                .select(Some(cur.min(self.row_kinds.len() - 1)));
-        }
-    }
-
-    fn clear_notification(&mut self) {
-        if let Some((_, ts)) = &self.notification {
-            if ts.elapsed() > Duration::from_secs(5) {
-                self.notification = None;
+            Focus::List => {
+                if self.visible.is_empty() {
+                    return;
+                }
+                let cur = self.list_state.selected().unwrap_or(0);
+                let next = if down {
+                    (cur + amount.max(1)).min(self.visible.len() - 1)
+                } else {
+                    cur.saturating_sub(amount.max(1))
+                };
+                self.list_state.select(Some(next));
             }
         }
     }
 
-    // ── shared actions ──────────────────────────────────────────────
+    fn select_edge(&mut self, last: bool) {
+        match self.focus {
+            Focus::Sidebar => {
+                let len = self.groups.len() + 1;
+                self.group_state.select(Some(if last { len - 1 } else { 0 }));
+                self.rebuild_visible(None);
+            }
+            Focus::List => {
+                if self.visible.is_empty() {
+                    return;
+                }
+                self.list_state
+                    .select(Some(if last { self.visible.len() - 1 } else { 0 }));
+            }
+        }
+    }
+
+    // ── permintaan aksi ─────────────────────────────────────────────
 
     fn request_start(&mut self) {
-        match self.selected_kind() {
-            Some(RowKind::Header(g)) => {
-                self.pending_actions.push(Action::StartGroup(g.clone()));
-                self.notify(&format!("Starting group: {g}"));
-            }
-            Some(RowKind::Tunnel(i)) => {
-                self.pending_actions.push(Action::Start(i));
-                self.notify("Starting tunnel...");
-            }
-            None => {}
+        match self.focus {
+            Focus::Sidebar => match self.selected_group_name().map(|s| s.to_string()) {
+                Some(g) => {
+                    self.pending.push(Action::StartGroup(g.clone()));
+                    self.notify(LogLevel::Info, &format!("Start grup: {g}"));
+                }
+                None => {
+                    self.pending.push(Action::StartAll);
+                    self.notify(LogLevel::Info, "Start semua tunnel enabled");
+                }
+            },
+            Focus::List => match self.selected_tunnel_index() {
+                Some(i) => {
+                    self.pending.push(Action::Start(i));
+                    self.notify(LogLevel::Info, "Start tunnel...");
+                }
+                None => self.notify(LogLevel::Warn, "Tidak ada tunnel terpilih"),
+            },
         }
     }
 
     fn request_stop(&mut self) {
-        match self.selected_kind() {
-            Some(RowKind::Header(g)) => {
-                self.pending_actions.push(Action::StopGroup(g.clone()));
-                self.notify(&format!("Stopping group: {g}"));
-            }
-            Some(RowKind::Tunnel(i)) => {
-                self.pending_actions.push(Action::Stop(i));
-                self.notify("Stopping tunnel...");
-            }
-            None => {}
+        match self.focus {
+            Focus::Sidebar => match self.selected_group_name().map(|s| s.to_string()) {
+                Some(g) => {
+                    self.pending.push(Action::StopGroup(g.clone()));
+                    self.notify(LogLevel::Info, &format!("Stop grup: {g}"));
+                }
+                None => {
+                    self.pending.push(Action::StopAll);
+                    self.notify(LogLevel::Info, "Stop semua tunnel");
+                }
+            },
+            Focus::List => match self.selected_tunnel_index() {
+                Some(i) => {
+                    self.pending.push(Action::Stop(i));
+                    self.notify(LogLevel::Info, "Stop tunnel...");
+                }
+                None => self.notify(LogLevel::Warn, "Tidak ada tunnel terpilih"),
+            },
         }
     }
 
     fn request_restart(&mut self) {
-        match self.selected_kind() {
-            Some(RowKind::Header(g)) => {
-                self.pending_actions.push(Action::StopGroup(g.clone()));
-                self.pending_actions.push(Action::StartGroup(g.clone()));
-                self.notify(&format!("Restarting group: {g}"));
-            }
-            Some(RowKind::Tunnel(i)) => {
-                self.pending_actions.push(Action::Restart(i));
-                self.notify("Restarting tunnel...");
-            }
-            None => {}
+        match self.focus {
+            Focus::Sidebar => match self.selected_group_name().map(|s| s.to_string()) {
+                Some(g) => {
+                    self.pending.push(Action::StopGroup(g.clone()));
+                    self.pending.push(Action::StartGroup(g.clone()));
+                    self.notify(LogLevel::Info, &format!("Restart grup: {g}"));
+                }
+                None => {
+                    self.pending.push(Action::StopAll);
+                    self.pending.push(Action::StartAll);
+                    self.notify(LogLevel::Info, "Restart semua tunnel");
+                }
+            },
+            Focus::List => match self.selected_tunnel_index() {
+                Some(i) => {
+                    self.pending.push(Action::Restart(i));
+                    self.notify(LogLevel::Info, "Restart tunnel...");
+                }
+                None => self.notify(LogLevel::Warn, "Tidak ada tunnel terpilih"),
+            },
         }
     }
 
-    fn request_start_all(&mut self) {
-        self.pending_actions.push(Action::StartAll);
-        self.notify("Starting all enabled tunnels...");
+    fn request_toggle(&mut self) {
+        match self.focus {
+            Focus::List => match self.selected_tunnel_index() {
+                Some(i) => self.toggle_tunnel(i),
+                None => self.notify(LogLevel::Warn, "Tidak ada tunnel terpilih"),
+            },
+            Focus::Sidebar => {
+                let group = self.selected_group_name().map(|s| s.to_string());
+                let (running, total) = self.group_counts(group.as_deref());
+                if total == 0 {
+                    self.notify(LogLevel::Warn, "Grup kosong");
+                } else if running < total {
+                    self.request_start();
+                } else {
+                    self.request_stop();
+                }
+            }
+        }
     }
 
-    fn request_stop_all(&mut self) {
-        self.pending_actions.push(Action::StopAll);
-        self.notify("Stopping all tunnels...");
+    fn toggle_tunnel(&mut self, i: usize) {
+        let active = self.snapshots.get(i).map(|s| s.is_active()).unwrap_or(false);
+        if active {
+            self.pending.push(Action::Stop(i));
+            self.notify(LogLevel::Info, "Stop tunnel...");
+        } else {
+            self.pending.push(Action::Start(i));
+            self.notify(LogLevel::Info, "Start tunnel...");
+        }
     }
 
     fn request_health_check(&mut self) {
-        self.pending_actions.push(Action::HealthCheck);
-        self.notify("Running health check...");
+        self.pending.push(Action::HealthCheck);
+        self.notify(LogLevel::Info, "Health check...");
     }
 
-    fn request_quit(&mut self) {
-        self.pending_actions.push(Action::Quit);
+    /// Jumlah tunnel yang masih berjalan (Running atau Reconnecting) dan
+    /// akan dimatikan oleh `stop_all()` saat aplikasi keluar.
+    pub fn active_count(&self) -> usize {
+        self.snapshots.iter().filter(|s| s.is_active()).count()
+    }
+
+    /// Keluar langsung bila tidak ada tunnel aktif; bila ada, minta konfirmasi
+    /// karena keluar akan mematikan semuanya.
+    fn request_quit(&mut self) -> AppMode {
+        let active = self.active_count();
+        if active == 0 {
+            self.pending.push(Action::Quit);
+            return AppMode::Normal;
+        }
+        AppMode::Confirm(ConfirmScreen::new_quit(&format!(
+            "Keluar? {active} tunnel yang berjalan akan dihentikan."
+        )))
     }
 
     fn open_add_form(&mut self) -> AppMode {
@@ -1009,8 +624,8 @@ impl App {
 
     fn open_import(&mut self) -> AppMode {
         let picker = PickerScreen::from_ssh_config();
-        if picker.items.is_empty() {
-            self.notify("No hosts in ~/.ssh/config");
+        if picker.is_empty() {
+            self.notify(LogLevel::Warn, "Tidak ada host di ~/.ssh/config");
             AppMode::Normal
         } else {
             AppMode::Picker(picker)
@@ -1018,851 +633,538 @@ impl App {
     }
 
     fn open_edit(&mut self) -> AppMode {
-        if let Some(i) = self.selected() {
-            if let Ok(mgr) = self.manager.lock() {
-                if let Some(t) = mgr.tunnels.get(i) {
-                    self.editing_index = Some(i);
-                    return AppMode::Form(FormScreen::new_edit(&t.config));
-                }
+        if self.focus != Focus::List {
+            self.notify(LogLevel::Warn, "Pilih tunnel di panel list dulu");
+            return AppMode::Normal;
+        }
+        match self.selected_snapshot() {
+            Some(snap) => {
+                let config = snap.config.clone();
+                let idx = self.selected_tunnel_index();
+                self.editing_index = idx;
+                AppMode::Form(FormScreen::new_edit(&config))
+            }
+            None => {
+                self.notify(LogLevel::Warn, "Tidak ada tunnel terpilih");
+                AppMode::Normal
             }
         }
-        AppMode::Normal
     }
 
     fn open_delete_confirm(&mut self) -> AppMode {
-        if let Some(i) = self.selected() {
-            if let Ok(mgr) = self.manager.lock() {
-                if let Some(t) = mgr.tunnels.get(i) {
-                    return AppMode::Confirm(ConfirmScreen::new(&format!(
-                        "Delete tunnel '{}'?",
-                        t.config.name
-                    )));
-                }
+        if self.focus != Focus::List {
+            self.notify(LogLevel::Warn, "Pilih tunnel di panel list dulu");
+            return AppMode::Normal;
+        }
+        match self.selected_snapshot() {
+            Some(snap) => AppMode::Confirm(ConfirmScreen::new(&format!(
+                "Hapus tunnel '{}'?",
+                snap.config.name
+            ))),
+            None => {
+                self.notify(LogLevel::Warn, "Tidak ada tunnel terpilih");
+                AppMode::Normal
             }
+        }
+    }
+
+    fn commit_form(&mut self, mut form: FormScreen) -> AppMode {
+        match form.validate() {
+            Ok(config) => {
+                match self.editing_index.take() {
+                    Some(i) => self.pending.push(Action::EditTunnel(i, config)),
+                    None => self.pending.push(Action::AddTunnel(config)),
+                }
+                AppMode::Normal
+            }
+            Err(msg) => {
+                self.notify(LogLevel::Warn, &msg);
+                AppMode::Form(form)
+            }
+        }
+    }
+
+    fn delete_selected(&mut self) -> AppMode {
+        if let Some(i) = self.selected_tunnel_index() {
+            self.pending.push(Action::DeleteTunnel(i));
         }
         AppMode::Normal
     }
 
-    fn commit_form(&mut self, form: &FormScreen) -> Result<(), String> {
-        let config = form.to_config()?;
-        if let Some(i) = self.editing_index.take() {
-            self.pending_actions.push(Action::EditTunnel(i, config));
-        } else {
-            self.pending_actions.push(Action::AddTunnel(config));
-        }
-        Ok(())
-    }
+    // ── command ─────────────────────────────────────────────────────
 
-    // ── mouse handling ──────────────────────────────────────────────
-
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        let old_mode = std::mem::replace(&mut self.mode, AppMode::Normal);
-        let new_mode = match old_mode {
-            AppMode::Form(form) => self.handle_mouse_form(mouse, form),
-            AppMode::Confirm(confirm) => self.handle_mouse_confirm(mouse, confirm),
-            AppMode::Picker(picker) => self.handle_mouse_picker(mouse, picker),
-            AppMode::Help => self.handle_mouse_help(mouse),
-            AppMode::Normal => self.handle_mouse_normal(mouse),
-        };
-        self.mode = new_mode;
-    }
-
-    fn handle_mouse_normal(&mut self, mouse: MouseEvent) -> AppMode {
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                let hit = self
-                    .action_buttons
-                    .iter()
-                    .find(|(rect, _)| rect_contains(*rect, mouse.column, mouse.row))
-                    .map(|(_, button)| *button);
-                if let Some(button) = hit {
-                    return self.activate_action_button(button);
-                }
-
-                let Some(idx) = visible_row_index(
-                    self.table_inner,
-                    mouse.column,
-                    mouse.row,
-                    self.table_state.offset(),
-                    self.row_kinds.len(),
-                ) else {
-                    return AppMode::Normal;
-                };
-
-                self.table_state.select(Some(idx));
-                if mouse.column == self.table_inner.x {
-                    match self.row_kinds[idx].clone() {
-                        RowKind::Header(g) => self.toggle_group(&g),
-                        RowKind::Tunnel(i) => self.toggle_tunnel(i),
-                    }
-                }
-                AppMode::Normal
-            }
-            MouseEventKind::ScrollUp => {
-                self.move_selection(false);
-                AppMode::Normal
-            }
-            MouseEventKind::ScrollDown => {
-                self.move_selection(true);
-                AppMode::Normal
-            }
-            _ => AppMode::Normal,
-        }
-    }
-
-    fn activate_action_button(&mut self, button: ActionButton) -> AppMode {
-        match button {
-            ActionButton::Start => {
+    pub fn run_command(&mut self, cmd: Command) -> AppMode {
+        match cmd {
+            Command::Start => {
                 self.request_start();
                 AppMode::Normal
             }
-            ActionButton::Stop => {
+            Command::Stop => {
                 self.request_stop();
                 AppMode::Normal
             }
-            ActionButton::Restart => {
+            Command::Restart => {
                 self.request_restart();
                 AppMode::Normal
             }
-            ActionButton::Edit => self.open_edit(),
-            ActionButton::Delete => self.open_delete_confirm(),
-            ActionButton::Add => self.open_add_form(),
-            ActionButton::Import => self.open_import(),
-            ActionButton::StartAll => {
-                self.request_start_all();
+            Command::Toggle => {
+                self.request_toggle();
                 AppMode::Normal
             }
-            ActionButton::StopAll => {
-                self.request_stop_all();
+            Command::StartAll => {
+                self.pending.push(Action::StartAll);
+                self.notify(LogLevel::Info, "Start semua tunnel enabled");
                 AppMode::Normal
             }
-            ActionButton::Health => {
+            Command::StopAll => {
+                self.pending.push(Action::StopAll);
+                self.notify(LogLevel::Info, "Stop semua tunnel");
+                AppMode::Normal
+            }
+            Command::Add => self.open_add_form(),
+            Command::Import => self.open_import(),
+            Command::Edit => self.open_edit(),
+            Command::Delete => self.open_delete_confirm(),
+            Command::Health => {
                 self.request_health_check();
                 AppMode::Normal
             }
-            ActionButton::Help => AppMode::Help,
-            ActionButton::Quit => {
-                self.request_quit();
+            Command::ToggleLog => {
+                self.bottom = match self.bottom {
+                    BottomPane::Detail => BottomPane::Log,
+                    BottomPane::Log => BottomPane::Detail,
+                };
                 AppMode::Normal
             }
-        }
-    }
-
-    fn handle_mouse_form(&mut self, mouse: MouseEvent, mut form: FormScreen) -> AppMode {
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            if rect_contains(form.save_rect, mouse.column, mouse.row) {
-                return match self.commit_form(&form) {
-                    Ok(()) => AppMode::Normal,
-                    Err(msg) => {
-                        self.notify(&msg);
-                        AppMode::Form(form)
-                    }
-                };
+            Command::Help => AppMode::Help(HelpScreen::new()),
+            Command::Quit => self.request_quit(),
+            Command::FocusSidebar => {
+                self.set_focus(Focus::Sidebar);
+                AppMode::Normal
             }
-            if rect_contains(form.cancel_rect, mouse.column, mouse.row) {
-                self.editing_index = None;
-                return AppMode::Normal;
+            Command::FocusList => {
+                self.set_focus(Focus::List);
+                AppMode::Normal
             }
-            if let Some(i) = form
-                .field_rects
-                .iter()
-                .position(|rect| rect_contains(*rect, mouse.column, mouse.row))
-            {
-                if form.active == i && matches!(form.fields[i].field_type, FieldType::Select { .. })
-                {
-                    form.cycle_select(true);
-                } else {
-                    form.active = i;
-                }
+            Command::StartFilter => {
+                self.filter_editing = true;
+                self.set_focus(Focus::List);
+                AppMode::Normal
             }
-        }
-        AppMode::Form(form)
-    }
-
-    fn handle_mouse_confirm(&mut self, mouse: MouseEvent, confirm: ConfirmScreen) -> AppMode {
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            if rect_contains(confirm.yes_rect, mouse.column, mouse.row) {
-                if let Some(i) = self.selected() {
-                    self.pending_actions.push(Action::DeleteTunnel(i));
-                }
-                return AppMode::Normal;
-            }
-            if rect_contains(confirm.no_rect, mouse.column, mouse.row) {
-                return AppMode::Normal;
-            }
-        }
-        AppMode::Confirm(confirm)
-    }
-
-    fn handle_mouse_picker(&mut self, mouse: MouseEvent, mut picker: PickerScreen) -> AppMode {
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left)
-                if rect_contains(picker.inner, mouse.column, mouse.row) =>
-            {
-                let row = mouse.row.saturating_sub(picker.inner.y) as usize;
-                if row < picker.items.len() {
-                    picker.selected = row;
-                    if let Some(form) = picker.selected_form() {
-                        return AppMode::Form(form);
-                    }
-                }
-            }
-            MouseEventKind::ScrollUp => picker.up(),
-            MouseEventKind::ScrollDown => picker.down(),
-            _ => {}
-        }
-        AppMode::Picker(picker)
-    }
-
-    fn handle_mouse_help(&mut self, mouse: MouseEvent) -> AppMode {
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            AppMode::Normal
-        } else {
-            AppMode::Help
-        }
-    }
-
-    fn toggle_tunnel(&mut self, i: usize) {
-        let running = self
-            .manager
-            .lock()
-            .ok()
-            .and_then(|mgr| mgr.snapshot(i))
-            .map(|(status, _, _)| {
-                matches!(
-                    status,
-                    TunnelStatus::Running | TunnelStatus::Reconnecting { .. }
-                )
-            })
-            .unwrap_or(false);
-        if running {
-            self.pending_actions.push(Action::Stop(i));
-            self.notify("Stopping tunnel...");
-        } else {
-            self.pending_actions.push(Action::Start(i));
-            self.notify("Starting tunnel...");
-        }
-    }
-
-    fn move_selection(&mut self, down: bool) {
-        let n = self.row_count();
-        if n == 0 {
-            return;
-        }
-        let i = self.table_state.selected().unwrap_or(0);
-        let next = if down {
-            if i + 1 < n {
-                i + 1
-            } else {
-                0
-            }
-        } else if i > 0 {
-            i - 1
-        } else {
-            n - 1
-        };
-        self.table_state.select(Some(next));
-    }
-
-    // ── key handling ────────────────────────────────────────────────
-
-    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) {
-        // Esc always cancels modals
-        if key.code == crossterm::event::KeyCode::Esc
-            && matches!(
-                &self.mode,
-                AppMode::Form(_) | AppMode::Confirm(_) | AppMode::Picker(_) | AppMode::Help
-            )
-        {
-            self.mode = AppMode::Normal;
-            self.editing_index = None;
-            return;
-        }
-
-        let old_mode = std::mem::replace(&mut self.mode, AppMode::Normal);
-        let new_mode = match old_mode {
-            AppMode::Form(mut form) => self.handle_form(key, &mut form),
-            AppMode::Confirm(confirm) => self.handle_confirm(key, confirm),
-            AppMode::Picker(mut picker) => self.handle_picker(key, &mut picker),
-            AppMode::Help => AppMode::Normal,
-            AppMode::Normal => self.handle_normal(key),
-        };
-        self.mode = new_mode;
-    }
-
-    fn handle_normal(&mut self, key: crossterm::event::KeyEvent) -> AppMode {
-        // Drain a pending key sequence first (Ctrl+g → Alt+N → 1/0).
-        match std::mem::replace(&mut self.pending_key, PendingKey::Idle) {
-            PendingKey::AwaitingGroupDigit => {
-                if let Some(digit) = Self::alt_digit(&key) {
-                    self.handle_group_digit(digit);
+            Command::ClearFilter => {
+                if self.filter.is_empty() {
                     return AppMode::Normal;
                 }
-                // unmatched → fall through and treat as fresh key
-            }
-            PendingKey::AwaitingGroupToggle(digit) => {
-                match key.code {
-                    crossterm::event::KeyCode::Char('1') => {
-                        self.dispatch_group_toggle(digit, true);
-                        return AppMode::Normal;
-                    }
-                    crossterm::event::KeyCode::Char('0') => {
-                        self.dispatch_group_toggle(digit, false);
-                        return AppMode::Normal;
-                    }
-                    _ => {
-                        // unmatched → fall through
-                    }
-                }
-            }
-            PendingKey::Idle => {}
-        }
-
-        self.handle_normal_key(key)
-    }
-
-    fn handle_normal_key(&mut self, key: crossterm::event::KeyEvent) -> AppMode {
-        use crossterm::event::{KeyCode, KeyModifiers};
-
-        match key.code {
-            KeyCode::Char('q') => {
-                self.request_quit();
+                self.filter.clear();
+                self.filter_editing = false;
+                let prev = self.selected_tunnel_index();
+                self.rebuild_visible(prev);
+                self.notify(LogLevel::Info, "Filter dibersihkan");
                 AppMode::Normal
             }
+        }
+    }
+
+    // ── keyboard ────────────────────────────────────────────────────
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        self.refresh();
+
+        // Ctrl+C berlaku di mode mana pun (termasuk saat form/dialog terbuka)
+        // dan mengikuti aturan konfirmasi quit yang sama dengan `q`.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.mode = self.request_quit();
+            return;
+        }
+
+        let mode = std::mem::replace(&mut self.mode, AppMode::Normal);
+        self.mode = match mode {
+            AppMode::Normal => self.handle_normal(key),
+            AppMode::Form(form) => self.handle_form(key, form),
+            AppMode::Confirm(confirm) => self.handle_confirm(key, confirm),
+            AppMode::Picker(picker) => self.handle_picker(key, picker),
+            AppMode::Help(help) => self.handle_help(key, help),
+        };
+    }
+
+    fn handle_normal(&mut self, key: KeyEvent) -> AppMode {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if self.filter_editing {
+            match key.code {
+                KeyCode::Esc => return self.run_command(Command::ClearFilter),
+                KeyCode::Enter => {
+                    self.filter_editing = false;
+                    return AppMode::Normal;
+                }
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                    let prev = self.selected_tunnel_index();
+                    self.rebuild_visible(prev);
+                    return AppMode::Normal;
+                }
+                KeyCode::Down | KeyCode::Up => {
+                    self.move_in_focus(key.code == KeyCode::Down, 1);
+                    return AppMode::Normal;
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.filter.push(c);
+                    let prev = self.selected_tunnel_index();
+                    self.rebuild_visible(prev);
+                    return AppMode::Normal;
+                }
+                _ => return AppMode::Normal,
+            }
+        }
+
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.toggle_focus();
+                AppMode::Normal
+            }
+            KeyCode::Left => self.run_command(Command::FocusSidebar),
+            KeyCode::Right => self.run_command(Command::FocusList),
             KeyCode::Char('j') | KeyCode::Down => {
-                self.move_selection(true);
+                self.move_in_focus(true, 1);
                 AppMode::Normal
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.move_selection(false);
+                self.move_in_focus(false, 1);
                 AppMode::Normal
             }
-            KeyCode::Char('1') => {
-                self.request_start();
+            KeyCode::PageDown => {
+                self.move_in_focus(true, self.list_page);
                 AppMode::Normal
             }
-            KeyCode::Char('0') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.request_stop_all();
+            KeyCode::PageUp => {
+                self.move_in_focus(false, self.list_page);
                 AppMode::Normal
             }
-            KeyCode::Char('0') => {
-                self.request_stop();
+            KeyCode::Char('g') if !ctrl => {
+                self.select_edge(false);
                 AppMode::Normal
             }
-            KeyCode::Char('r') => {
-                self.request_restart();
+            KeyCode::Char('G') => {
+                self.select_edge(true);
                 AppMode::Normal
             }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(RowKind::Header(g)) = self.selected_kind() {
-                    self.toggle_group(&g);
-                }
-                AppMode::Normal
+            KeyCode::Char('s') if !ctrl => self.run_command(Command::Start),
+            KeyCode::Char('x') if !ctrl => self.run_command(Command::Stop),
+            KeyCode::Char('r') if !ctrl => self.run_command(Command::Restart),
+            KeyCode::Char('S') => self.run_command(Command::StartAll),
+            KeyCode::Char('X') => self.run_command(Command::StopAll),
+            KeyCode::Char(' ') | KeyCode::Enter => self.run_command(Command::Toggle),
+            KeyCode::Char('a') if !ctrl => self.run_command(Command::Add),
+            KeyCode::Char('i') if !ctrl => self.run_command(Command::Import),
+            KeyCode::Char('e') if !ctrl => self.run_command(Command::Edit),
+            KeyCode::Char('d') if !ctrl => self.run_command(Command::Delete),
+            KeyCode::Char('h') if !ctrl => self.run_command(Command::Health),
+            KeyCode::Char('l') if !ctrl => self.run_command(Command::ToggleLog),
+            KeyCode::Char('?') => self.run_command(Command::Help),
+            KeyCode::Char('q') if !ctrl => self.run_command(Command::Quit),
+            KeyCode::Char('/') | KeyCode::Char('f') if !ctrl => {
+                self.run_command(Command::StartFilter)
             }
-            KeyCode::Char('?') => AppMode::Help,
-            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.pending_key = PendingKey::AwaitingGroupDigit;
-                self.notify("Group: Alt+<1..9> to pick");
-                AppMode::Normal
-            }
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.request_start_all();
-                AppMode::Normal
-            }
-            KeyCode::Char('a') => self.open_add_form(),
-            KeyCode::Char('i') => self.open_import(),
-            KeyCode::Char('e') => self.open_edit(),
-            KeyCode::Char('d') => self.open_delete_confirm(),
-            KeyCode::Char('h') => {
-                self.request_health_check();
-                AppMode::Normal
-            }
-            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.request_stop_all();
-                AppMode::Normal
-            }
+            KeyCode::Esc => self.run_command(Command::ClearFilter),
             _ => AppMode::Normal,
         }
     }
 
-    fn handle_form(&mut self, key: crossterm::event::KeyEvent, form: &mut FormScreen) -> AppMode {
-        use crossterm::event::KeyCode;
-
+    fn handle_form(&mut self, key: KeyEvent, mut form: FormScreen) -> AppMode {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Enter => match self.commit_form(form) {
-                Ok(()) => AppMode::Normal,
-                Err(msg) => {
-                    self.notify(&msg);
-                    AppMode::Form(form.clone())
-                }
-            },
+            KeyCode::Esc => {
+                self.editing_index = None;
+                AppMode::Normal
+            }
+            KeyCode::Enter => self.commit_form(form),
+            KeyCode::Char('s') if ctrl => self.commit_form(form),
+            KeyCode::Char('u') if ctrl => {
+                form.clear_active();
+                AppMode::Form(form)
+            }
             KeyCode::Tab | KeyCode::Down => {
                 form.next_field();
-                AppMode::Form(form.clone())
+                AppMode::Form(form)
             }
             KeyCode::BackTab | KeyCode::Up => {
                 form.prev_field();
-                AppMode::Form(form.clone())
+                AppMode::Form(form)
             }
             KeyCode::Char(' ') => {
-                form.cycle_select(true);
-                AppMode::Form(form.clone())
-            }
-            KeyCode::Backspace => {
-                form.fields[form.active].input.backspace();
-                AppMode::Form(form.clone())
-            }
-            KeyCode::Delete => {
-                form.fields[form.active].input.delete();
-                AppMode::Form(form.clone())
+                if form.active_is_text() {
+                    form.input_char(' ');
+                } else {
+                    form.cycle(true);
+                }
+                AppMode::Form(form)
             }
             KeyCode::Left => {
-                form.fields[form.active].input.cursor_left();
-                AppMode::Form(form.clone())
+                form.cursor_left();
+                AppMode::Form(form)
             }
             KeyCode::Right => {
-                form.fields[form.active].input.cursor_right();
-                AppMode::Form(form.clone())
+                form.cursor_right();
+                AppMode::Form(form)
             }
             KeyCode::Home => {
-                form.fields[form.active].input.home();
-                AppMode::Form(form.clone())
+                form.cursor_home();
+                AppMode::Form(form)
             }
             KeyCode::End => {
-                form.fields[form.active].input.end();
-                AppMode::Form(form.clone())
+                form.cursor_end();
+                AppMode::Form(form)
             }
-            KeyCode::Char(c) => {
-                form.handle_key(c);
-                AppMode::Form(form.clone())
+            KeyCode::Backspace => {
+                form.backspace();
+                AppMode::Form(form)
             }
-            _ => AppMode::Form(form.clone()),
+            KeyCode::Delete => {
+                form.delete();
+                AppMode::Form(form)
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                form.input_char(c);
+                AppMode::Form(form)
+            }
+            _ => AppMode::Form(form),
         }
     }
 
-    fn handle_confirm(
-        &mut self,
-        key: crossterm::event::KeyEvent,
-        _confirm: ConfirmScreen,
-    ) -> AppMode {
-        use crossterm::event::KeyCode;
+    fn handle_confirm(&mut self, key: KeyEvent, mut confirm: ConfirmScreen) -> AppMode {
+        match confirm.handle_key(key) {
+            Some(ConfirmOutcome::Yes) => self.resolve_confirm(confirm.kind()),
+            Some(ConfirmOutcome::No) => AppMode::Normal,
+            None => AppMode::Confirm(confirm),
+        }
+    }
 
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                if let Some(i) = self.selected() {
-                    self.pending_actions.push(Action::DeleteTunnel(i));
-                }
+    fn resolve_confirm(&mut self, kind: ConfirmKind) -> AppMode {
+        match kind {
+            ConfirmKind::Delete => self.delete_selected(),
+            ConfirmKind::Quit => {
+                self.pending.push(Action::Quit);
                 AppMode::Normal
             }
-            KeyCode::Char('n') | KeyCode::Char('N') => AppMode::Normal,
-            _ => AppMode::Confirm(_confirm),
         }
     }
 
-    fn handle_picker(
-        &mut self,
-        key: crossterm::event::KeyEvent,
-        picker: &mut PickerScreen,
-    ) -> AppMode {
-        use crossterm::event::KeyCode;
+    fn handle_picker(&mut self, key: KeyEvent, mut picker: PickerScreen) -> AppMode {
+        if key.code == KeyCode::Esc {
+            return AppMode::Normal;
+        }
+        match picker.handle_key(key) {
+            Some(form) => {
+                self.editing_index = None;
+                AppMode::Form(form)
+            }
+            None => AppMode::Picker(picker),
+        }
+    }
 
+    fn handle_help(&mut self, key: KeyEvent, mut help: HelpScreen) -> AppMode {
         match key.code {
-            KeyCode::Enter => {
-                if let Some(form) = picker.selected_form() {
-                    return AppMode::Form(form);
-                }
-                AppMode::Picker(picker.clone())
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
+                AppMode::Normal
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                picker.down();
-                AppMode::Picker(picker.clone())
+            _ => {
+                help.handle_key(key);
+                AppMode::Help(help)
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                picker.up();
-                AppMode::Picker(picker.clone())
-            }
-            _ => AppMode::Picker(picker.clone()),
         }
     }
 
-    // ── rendering ───────────────────────────────────────────────────
+    // ── mouse ───────────────────────────────────────────────────────
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        self.refresh();
+        let (x, y) = (mouse.column, mouse.row);
+        let mode = std::mem::replace(&mut self.mode, AppMode::Normal);
+        self.mode = match mode {
+            AppMode::Normal => self.handle_mouse_normal(mouse),
+            AppMode::Form(mut form) => {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    match form.click(x, y) {
+                        Some(FormHit::Save) => self.commit_form(form),
+                        Some(FormHit::Cancel) => {
+                            self.editing_index = None;
+                            AppMode::Normal
+                        }
+                        Some(hit @ FormHit::Field(_)) => {
+                            form.activate(hit);
+                            AppMode::Form(form)
+                        }
+                        None => AppMode::Form(form),
+                    }
+                } else {
+                    AppMode::Form(form)
+                }
+            }
+            AppMode::Confirm(confirm) => {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    match confirm.click(x, y) {
+                        Some(ConfirmOutcome::Yes) => self.resolve_confirm(confirm.kind()),
+                        Some(ConfirmOutcome::No) => AppMode::Normal,
+                        None => AppMode::Confirm(confirm),
+                    }
+                } else {
+                    AppMode::Confirm(confirm)
+                }
+            }
+            AppMode::Picker(mut picker) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => match picker.click(x, y) {
+                    Some(form) => {
+                        self.editing_index = None;
+                        AppMode::Form(form)
+                    }
+                    None => AppMode::Picker(picker),
+                },
+                MouseEventKind::ScrollUp => {
+                    picker.move_selection(false);
+                    AppMode::Picker(picker)
+                }
+                MouseEventKind::ScrollDown => {
+                    picker.move_selection(true);
+                    AppMode::Picker(picker)
+                }
+                _ => AppMode::Picker(picker),
+            },
+            AppMode::Help(help) => {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    AppMode::Normal
+                } else {
+                    AppMode::Help(help)
+                }
+            }
+        };
+    }
+
+    fn handle_mouse_normal(&mut self, mouse: MouseEvent) -> AppMode {
+        let (x, y) = (mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(cmd) = self
+                    .hint_rects
+                    .iter()
+                    .find(|(rect, _)| rect_contains(*rect, x, y))
+                    .map(|(_, cmd)| *cmd)
+                {
+                    return self.run_command(cmd);
+                }
+
+                if rect_contains(self.sidebar_rect, x, y) {
+                    let idx = (y - self.sidebar_rect.y) as usize + self.group_state.offset();
+                    if idx <= self.groups.len() {
+                        self.group_state.select(Some(idx));
+                        self.set_focus(Focus::Sidebar);
+                        self.rebuild_visible(None);
+                    }
+                    return AppMode::Normal;
+                }
+
+                if rect_contains(self.list_rect, x, y) {
+                    let idx = self.list_state.offset() + (y - self.list_rect.y) as usize;
+                    if idx < self.visible.len() {
+                        self.list_state.select(Some(idx));
+                        self.set_focus(Focus::List);
+                        if x == self.list_rect.x {
+                            let tunnel = self.visible[idx];
+                            self.toggle_tunnel(tunnel);
+                        }
+                    }
+                    return AppMode::Normal;
+                }
+
+                AppMode::Normal
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
+                let target = if rect_contains(self.list_rect, x, y) {
+                    Focus::List
+                } else if rect_contains(self.sidebar_rect, x, y) {
+                    Focus::Sidebar
+                } else {
+                    self.focus
+                };
+                let saved = self.focus;
+                self.focus = target;
+                self.move_in_focus(down, 1);
+                self.focus = saved;
+                AppMode::Normal
+            }
+            _ => AppMode::Normal,
+        }
+    }
+
+    // ── render ──────────────────────────────────────────────────────
 
     pub fn render(&mut self, f: &mut Frame) {
-        self.clear_notification();
-        let area = f.area();
-
-        let layout = Layout::default()
-            .direction(ratatui::layout::Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(3),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
-            .split(area);
-
-        self.render_header(f, layout[0]);
-        self.render_table(f, layout[1]);
-        self.render_status(f, layout[2]);
-        self.render_action_bar(f, layout[3]);
-
-        match &mut self.mode {
-            AppMode::Form(form) => form.render(area, f),
-            AppMode::Confirm(confirm) => confirm.render(area, f),
-            AppMode::Picker(picker) => picker.render(area, f),
-            AppMode::Help => HelpScreen.render(area, f),
-            _ => {}
-        }
+        self.refresh();
+        self.expire_toast();
+        ui::render(self, f);
     }
 
-    fn render_header(&self, f: &mut Frame, area: Rect) {
-        let text = Line::from(vec![
-            Span::styled(
-                " STM15 ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "─ SSH Tunnel Manager ",
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]);
-        f.render_widget(Paragraph::new(text), area);
-    }
-
-    fn render_table(&mut self, f: &mut Frame, area: Rect) {
-        self.rebuild_row_kinds();
-        self.table_inner = Rect::new(
-            area.x.saturating_add(1),
-            area.y.saturating_add(1),
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
-        );
-
-        let snapshots: Vec<(TunnelConfig, TunnelStatus, Option<Instant>, String)> = {
-            let mgr = self.manager.lock().unwrap();
-            (0..mgr.tunnels.len())
-                .map(|i| {
-                    let config = mgr.tunnels[i].config.clone();
-                    let (status, start, err) =
-                        mgr.snapshot(i)
-                            .unwrap_or((TunnelStatus::Stopped, None, String::new()));
-                    (config, status, start, err)
-                })
-                .collect()
-        };
-
-        let group_running = {
-            let mgr = self.manager.lock().unwrap();
-            mgr.groups()
-                .into_iter()
-                .map(|g| {
-                    let (running, total) =
-                        mgr.tunnels_in_group(&g).iter().fold((0, 0), |(r, t), i| {
-                            let is_running = matches!(
-                                snapshots.get(*i).map(|(_, s, _, _)| s),
-                                Some(TunnelStatus::Running)
-                            );
-                            (r + if is_running { 1 } else { 0 }, t + 1)
-                        });
-                    (g, running, total)
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let header = Row::new(vec![
-            Cell::from(""),
-            Cell::from(Span::styled(
-                " Name ",
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Cell::from(Span::styled(
-                " Type ",
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Cell::from(Span::styled(
-                " Local ",
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Cell::from(Span::styled(
-                " Remote ",
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Cell::from(Span::styled(
-                " SSH Host ",
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Cell::from(Span::styled(
-                " Uptime ",
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Cell::from(Span::styled(
-                " Error ",
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-        ]);
-
-        let widths = [
-            Constraint::Length(1),
-            Constraint::Percentage(20),
-            Constraint::Length(9),
-            Constraint::Length(7),
-            Constraint::Percentage(18),
-            Constraint::Percentage(22),
-            Constraint::Length(8),
-            Constraint::Percentage(24),
-        ];
-
-        let empty_snap: (TunnelConfig, TunnelStatus, Option<Instant>, String) = (
-            TunnelConfig {
-                name: String::new(),
-                group: None,
-                tunnel_type: String::new(),
-                local_port: 0,
-                ssh_host: String::new(),
-                ssh_port: 22,
-                ssh_user: String::new(),
-                ssh_key: String::new(),
-                remote_host: String::new(),
-                remote_port: 0,
-                enabled: false,
-            },
-            TunnelStatus::Stopped,
-            None,
-            String::new(),
-        );
-
-        let rows: Vec<Row> = self
-            .row_kinds
-            .iter()
-            .map(|kind| match kind {
-                RowKind::Header(g) => {
-                    let expanded = !self.collapsed_groups.contains(g);
-                    let marker = if expanded { "▼" } else { "▶" };
-                    let (running, total) = group_running
-                        .iter()
-                        .find(|(name, _, _)| name == g)
-                        .map(|(_, r, t)| (*r, *t))
-                        .unwrap_or((0, 0));
-                    Row::new(vec![
-                        Cell::from(Span::styled(
-                            marker,
-                            Style::default()
-                                .fg(Color::Magenta)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        Cell::from(Span::styled(
-                            format!(" {g}"),
-                            Style::default()
-                                .fg(Color::Magenta)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        Cell::from(""),
-                        Cell::from(""),
-                        Cell::from(Span::styled(
-                            format!("{running}/{total} running"),
-                            Style::default().fg(Color::DarkGray),
-                        )),
-                        Cell::from(""),
-                        Cell::from(""),
-                        Cell::from(""),
-                    ])
-                }
-                RowKind::Tunnel(i) => {
-                    let (config, status, start, err) = snapshots.get(*i).unwrap_or(&empty_snap);
-
-                    let symbol = status.symbol();
-                    let color = match status {
-                        TunnelStatus::Running => Color::Green,
-                        TunnelStatus::Reconnecting { .. } => Color::Yellow,
-                        TunnelStatus::Stopped => Color::DarkGray,
-                    };
-
-                    let uptime_str = match start {
-                        Some(t) => {
-                            let elapsed = t.elapsed().as_secs();
-                            if elapsed >= 3600 {
-                                format!("{}h{:02}m", elapsed / 3600, (elapsed % 3600) / 60)
-                            } else if elapsed >= 60 {
-                                format!("{}m{:02}s", elapsed / 60, elapsed % 60)
-                            } else {
-                                format!("{}s", elapsed)
-                            }
-                        }
-                        None => "-".into(),
-                    };
-
-                    let remote = if config.remote_port > 0 {
-                        format!("{}:{}", config.remote_host, config.remote_port)
-                    } else {
-                        "-".into()
-                    };
-
-                    let ssh = if config.ssh_user.is_empty() {
-                        config.ssh_host.clone()
-                    } else {
-                        format!("{}@{}", config.ssh_user, config.ssh_host)
-                    };
-
-                    let err_display: String = err.chars().take(40).collect();
-
-                    Row::new(vec![
-                        Cell::from(Span::styled(symbol, Style::default().fg(color))),
-                        Cell::from(format!("  {}", config.name)),
-                        Cell::from(Span::styled(
-                            config.tunnel_type.clone(),
-                            Style::default().fg(Color::Cyan),
-                        )),
-                        Cell::from(config.local_port.to_string()),
-                        Cell::from(remote),
-                        Cell::from(ssh),
-                        Cell::from(uptime_str),
-                        Cell::from(Span::styled(err_display, Style::default().fg(Color::Red))),
-                    ])
-                }
-            })
-            .collect();
-
-        let table = Table::new(rows, widths)
-            .header(header)
-            .block(Block::default().borders(Borders::ALL))
-            .highlight_style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("");
-
-        f.render_stateful_widget(table, area, &mut self.table_state);
-    }
-
-    fn render_action_bar(&mut self, f: &mut Frame, area: Rect) {
-        self.action_buttons.clear();
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-
-        let mut buttons: Vec<(&str, ActionButton)> = Vec::new();
-        match self.selected_kind() {
-            Some(RowKind::Header(_)) => {
-                buttons.extend([
-                    ("Start", ActionButton::Start),
-                    ("Stop", ActionButton::Stop),
-                    ("Restart", ActionButton::Restart),
-                ]);
+    /// Render dialog di atas layout utama.
+    pub(crate) fn render_overlay(&mut self, area: Rect, f: &mut Frame) {
+        let mode = std::mem::replace(&mut self.mode, AppMode::Normal);
+        match mode {
+            AppMode::Normal => {}
+            AppMode::Form(mut form) => {
+                form.render(area, f);
+                self.mode = AppMode::Form(form);
             }
-            Some(RowKind::Tunnel(_)) => {
-                buttons.extend([
-                    ("Start", ActionButton::Start),
-                    ("Stop", ActionButton::Stop),
-                    ("Restart", ActionButton::Restart),
-                    ("Edit", ActionButton::Edit),
-                    ("Delete", ActionButton::Delete),
-                ]);
+            AppMode::Confirm(mut confirm) => {
+                confirm.render(area, f);
+                self.mode = AppMode::Confirm(confirm);
             }
-            None => {}
+            AppMode::Picker(mut picker) => {
+                picker.render(area, f);
+                self.mode = AppMode::Picker(picker);
+            }
+            AppMode::Help(mut help) => {
+                help.render(area, f);
+                self.mode = AppMode::Help(help);
+            }
         }
-        buttons.extend([
-            ("Add", ActionButton::Add),
-            ("Import", ActionButton::Import),
-            ("Start all", ActionButton::StartAll),
-            ("Stop all", ActionButton::StopAll),
-            ("Health", ActionButton::Health),
-            ("Help", ActionButton::Help),
-            ("Quit", ActionButton::Quit),
-        ]);
-
-        let available = area.width.saturating_sub(1);
-        let full_width: u16 = buttons
-            .iter()
-            .map(|(label, _)| label.chars().count() as u16 + 3)
-            .sum();
-        let compact = full_width > available;
-
-        let right = area.x.saturating_add(area.width);
-        let mut spans: Vec<Span> = Vec::new();
-        let mut x = area.x.saturating_add(1);
-        for (label, button) in buttons {
-            push_action_button(
-                &mut spans,
-                &mut self.action_buttons,
-                &mut x,
-                right,
-                area.y,
-                label,
-                compact,
-                button,
-            );
-        }
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    fn render_status(&self, f: &mut Frame, area: Rect) {
-        let summary = self
-            .manager
-            .lock()
-            .map(|mgr| mgr.status_summary())
-            .unwrap_or_else(|_| "…".into());
-
-        let mut spans = vec![Span::styled(
-            format!(" {} ", summary),
-            Style::default().fg(Color::DarkGray),
-        )];
-
-        if let Some((msg, _)) = &self.notification {
-            spans.push(Span::styled(
-                format!(" | {} ", msg),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 }
 
-// ── action execution ────────────────────────────────────────────────
+// ── eksekusi aksi ───────────────────────────────────────────────────
 
 pub async fn execute_action(action: Action, manager: Arc<Mutex<TunnelManager>>, app: &mut App) {
     match action {
         Action::Start(i) => {
-            let mgr = manager.lock().unwrap();
-            let name = mgr
-                .tunnels
-                .get(i)
-                .map(|t| t.config.name.clone())
-                .unwrap_or_default();
-            mgr.start(i);
-            drop(mgr);
-            app.notify(&format!("Started: {name}"));
+            let name = {
+                let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
+                let name = mgr.tunnels.get(i).map(|t| t.config.name.clone()).unwrap_or_default();
+                mgr.start(i);
+                name
+            };
+            app.notify(LogLevel::Info, &format!("Start: {name}"));
         }
         Action::Stop(i) => {
-            let mgr = manager.lock().unwrap();
-            let name = mgr
-                .tunnels
-                .get(i)
-                .map(|t| t.config.name.clone())
-                .unwrap_or_default();
-            mgr.stop(i);
-            drop(mgr);
-            app.notify(&format!("Stopped: {name}"));
+            let name = {
+                let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
+                let name = mgr.tunnels.get(i).map(|t| t.config.name.clone()).unwrap_or_default();
+                mgr.stop(i);
+                name
+            };
+            app.notify(LogLevel::Info, &format!("Stop: {name}"));
         }
         Action::Restart(i) => {
-            let mgr = manager.lock().unwrap();
-            let name = mgr
-                .tunnels
-                .get(i)
-                .map(|t| t.config.name.clone())
-                .unwrap_or_default();
-            mgr.restart(i);
-            drop(mgr);
-            app.notify(&format!("Restarted: {name}"));
+            let name = {
+                let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
+                let name = mgr.tunnels.get(i).map(|t| t.config.name.clone()).unwrap_or_default();
+                mgr.restart(i);
+                name
+            };
+            app.notify(LogLevel::Info, &format!("Restart: {name}"));
         }
         Action::AddTunnel(config) => {
             let name = config.name.clone();
             let enabled = config.enabled;
-            let mut mgr = manager.lock().unwrap();
+            let mut mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
             mgr.add_tunnel(config);
             let idx = mgr.tunnels.len() - 1;
             let save_result = mgr.save_config();
@@ -1870,21 +1172,21 @@ pub async fn execute_action(action: Action, manager: Arc<Mutex<TunnelManager>>, 
                 mgr.start(idx);
             }
             drop(mgr);
+            app.focus_tunnel(idx);
             match save_result {
-                Err(e) => app.notify(&format!("Save failed: {e}")),
-                Ok(()) => app.notify(&format!("Added: {name}")),
+                Err(e) => app.notify(LogLevel::Error, &format!("Gagal menyimpan: {e}")),
+                Ok(()) => app.notify(LogLevel::Success, &format!("Ditambahkan: {name}")),
             }
         }
         Action::EditTunnel(i, config) => {
             let name = config.name.clone();
             let enabled = config.enabled;
             {
-                let mgr = manager.lock().unwrap();
+                let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
                 mgr.stop(i);
-                drop(mgr);
             }
-            {
-                let mut mgr = manager.lock().unwrap();
+            let save_result = {
+                let mut mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(t) = mgr.tunnels.get_mut(i) {
                     t.config = config;
                 }
@@ -1892,191 +1194,700 @@ pub async fn execute_action(action: Action, manager: Arc<Mutex<TunnelManager>>, 
                 if enabled {
                     mgr.start(i);
                 }
-                drop(mgr);
-                match save_result {
-                    Err(e) => app.notify(&format!("Save failed: {e}")),
-                    Ok(()) => app.notify(&format!("Updated: {name}")),
-                }
+                save_result
+            };
+            app.focus_tunnel(i);
+            match save_result {
+                Err(e) => app.notify(LogLevel::Error, &format!("Gagal menyimpan: {e}")),
+                Ok(()) => app.notify(LogLevel::Success, &format!("Diperbarui: {name}")),
             }
         }
         Action::DeleteTunnel(i) => {
-            let mut mgr = manager.lock().unwrap();
+            let mut mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
             mgr.stop(i);
-            let t = mgr.remove_tunnel(i);
+            let removed = mgr.remove_tunnel(i);
             let save_result = mgr.save_config();
             drop(mgr);
             app.clamp_selection();
             match save_result {
-                Err(e) => app.notify(&format!("Save failed: {e}")),
+                Err(e) => app.notify(LogLevel::Error, &format!("Gagal menyimpan: {e}")),
                 Ok(()) => {
-                    if let Some(t) = t {
-                        app.notify(&format!("Deleted: {}", t.config.name));
+                    if let Some(t) = removed {
+                        app.notify(LogLevel::Success, &format!("Dihapus: {}", t.config.name));
                     }
                 }
             }
         }
         Action::StartAll => {
-            let mgr = manager.lock().unwrap();
-            mgr.start_all_enabled();
-            drop(mgr);
-            app.notify("Started all enabled tunnels");
+            {
+                let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.start_all_enabled();
+            }
+            app.notify(LogLevel::Info, "Start semua tunnel enabled");
         }
         Action::StopAll => {
-            let mgr = manager.lock().unwrap();
-            mgr.stop_all();
-            drop(mgr);
-            app.notify("Stopped all tunnels");
+            {
+                let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.stop_all();
+            }
+            app.notify(LogLevel::Info, "Stop semua tunnel");
         }
         Action::StartGroup(g) => {
-            let mgr = manager.lock().unwrap();
-            mgr.start_group(&g);
-            drop(mgr);
-            app.notify(&format!("Started group: {g}"));
+            {
+                let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.start_group(&g);
+            }
+            app.notify(LogLevel::Info, &format!("Start grup: {g}"));
         }
         Action::StopGroup(g) => {
-            let mgr = manager.lock().unwrap();
-            mgr.stop_group(&g);
-            drop(mgr);
-            app.notify(&format!("Stopped group: {g}"));
+            {
+                let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.stop_group(&g);
+            }
+            app.notify(LogLevel::Info, &format!("Stop grup: {g}"));
         }
         Action::HealthCheck => {
             let results = tunnel::force_health_check(manager.clone()).await;
-            let msg: Vec<String> = results
-                .iter()
-                .map(|(name, ok)| format!("{name}: {}", if *ok { "OK" } else { "FAIL" }))
-                .collect();
-            if msg.is_empty() {
-                app.notify("No running tunnels");
+            if results.is_empty() {
+                app.notify(LogLevel::Warn, "Tidak ada tunnel yang berjalan");
             } else {
-                app.notify(&msg.join(" | "));
+                let ok = results.iter().filter(|(_, healthy)| *healthy).count();
+                let fail = results.len() - ok;
+                for (name, healthy) in &results {
+                    app.log_only(
+                        if *healthy { LogLevel::Success } else { LogLevel::Error },
+                        &format!(
+                            "health: {name} {}",
+                            if *healthy { "OK" } else { "GAGAL" }
+                        ),
+                    );
+                }
+                let level = if fail == 0 { LogLevel::Success } else { LogLevel::Warn };
+                app.notify(level, &format!("Health check: {ok} OK · {fail} gagal"));
             }
         }
         Action::Quit => {
-            app.notify("Quitting...");
+            app.log_only(LogLevel::Info, "Keluar");
         }
-    }
-}
-
-// ── helpers ─────────────────────────────────────────────────────────
-
-fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    Rect::new(x, y, width.min(area.width), height.min(area.height))
-}
-
-fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
-    x >= rect.x
-        && x < rect.x.saturating_add(rect.width)
-        && y >= rect.y
-        && y < rect.y.saturating_add(rect.height)
-}
-
-fn visible_row_index(
-    inner: Rect,
-    x: u16,
-    y: u16,
-    offset: usize,
-    row_count: usize,
-) -> Option<usize> {
-    if !rect_contains(inner, x, y) {
-        return None;
-    }
-    let data_top = inner.y.saturating_add(1);
-    if y < data_top {
-        return None;
-    }
-    let idx = offset + (y - data_top) as usize;
-    (idx < row_count).then_some(idx)
-}
-
-fn push_action_button(
-    spans: &mut Vec<Span<'static>>,
-    rects: &mut Vec<(Rect, ActionButton)>,
-    x: &mut u16,
-    right: u16,
-    row: u16,
-    label: &str,
-    compact: bool,
-    button: ActionButton,
-) {
-    let style = Style::default()
-        .fg(Color::White)
-        .bg(Color::DarkGray)
-        .add_modifier(Modifier::BOLD);
-
-    if compact {
-        let width = label.chars().count() as u16;
-        if x.saturating_add(width) > right {
-            return;
-        }
-        spans.push(Span::styled(label.to_string(), style));
-        rects.push((Rect::new(*x, row, width, 1), button));
-        *x = x.saturating_add(width);
-        if *x < right {
-            spans.push(Span::raw(" "));
-            *x = x.saturating_add(1);
-        }
-    } else {
-        let text = format!("[{label}] ");
-        let width = text.chars().count() as u16;
-        if x.saturating_add(width) > right {
-            return;
-        }
-        spans.push(Span::styled(text, style));
-        rects.push((Rect::new(*x, row, width, 1), button));
-        *x = x.saturating_add(width);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::path::PathBuf;
 
-    #[test]
-    fn alt_digit_recognises_alt_number_keys() {
-        let key = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT);
-        assert_eq!(App::alt_digit(&key), Some(3));
+    fn cfg(name: &str, group: Option<&str>, port: u16) -> TunnelConfig {
+        TunnelConfig {
+            name: name.into(),
+            group: group.map(|s| s.into()),
+            tunnel_type: "local".into(),
+            local_port: port,
+            ssh_host: format!("{name}.example.com"),
+            ssh_port: 22,
+            ssh_user: "deploy".into(),
+            ssh_key: String::new(),
+            remote_host: "localhost".into(),
+            remote_port: 3306,
+            enabled: false,
+        }
+    }
+
+    fn app_with(tunnels: Vec<TunnelConfig>) -> App {
+        let mut mgr = TunnelManager::new(Some(PathBuf::from("/tmp/stm15-test-never-written.yaml")));
+        for t in tunnels {
+            mgr.add_tunnel(t);
+        }
+        App::new(Arc::new(Mutex::new(mgr)))
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     #[test]
-    fn alt_digit_rejects_non_alt_or_non_digit() {
-        let plain = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE);
-        assert_eq!(App::alt_digit(&plain), None);
-        let alt_letter = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
-        assert_eq!(App::alt_digit(&alt_letter), None);
-        let ctrl_digit = KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL);
-        assert_eq!(App::alt_digit(&ctrl_digit), None);
+    fn all_entry_lists_every_tunnel() {
+        let app = app_with(vec![
+            cfg("db", Some("prod"), 3307),
+            cfg("cache", Some("prod"), 6379),
+            cfg("socks", Some("tools"), 1080),
+        ]);
+        assert_eq!(app.selected_group_name(), None);
+        assert_eq!(app.visible, vec![0, 1, 2]);
     }
 
     #[test]
-    fn visible_row_index_skips_header_and_applies_offset() {
-        let inner = Rect::new(1, 1, 20, 10);
-        assert_eq!(visible_row_index(inner, 5, 1, 0, 5), None);
-        assert_eq!(visible_row_index(inner, 5, 2, 0, 5), Some(0));
-        assert_eq!(visible_row_index(inner, 5, 4, 2, 5), Some(4));
-        assert_eq!(visible_row_index(inner, 5, 6, 2, 5), None);
-        assert_eq!(visible_row_index(inner, 0, 2, 0, 5), None);
+    fn selecting_a_group_narrows_the_list() {
+        let mut app = app_with(vec![
+            cfg("db", Some("prod"), 3307),
+            cfg("cache", Some("prod"), 6379),
+            cfg("socks", Some("tools"), 1080),
+        ]);
+        app.set_focus(Focus::Sidebar);
+        app.handle_key(key(KeyCode::Down)); // prod
+        assert_eq!(app.selected_group_name(), Some("prod"));
+        assert_eq!(app.visible, vec![0, 1]);
+
+        app.handle_key(key(KeyCode::Down)); // tools
+        assert_eq!(app.visible, vec![2]);
     }
 
     #[test]
-    fn mouse_click_selects_table_row() {
-        let manager = Arc::new(Mutex::new(TunnelManager::new(Some(
-            std::path::PathBuf::from("/tmp/stm15-test-no-config"),
-        ))));
-        let mut app = App::new(manager);
-        app.row_kinds = vec![RowKind::Header("default".into()), RowKind::Tunnel(0)];
-        app.table_inner = Rect::new(1, 1, 20, 10);
-        app.table_state.select(Some(0));
+    fn filter_narrows_by_name_and_host() {
+        let mut app = app_with(vec![
+            cfg("db", Some("prod"), 3307),
+            cfg("cache", Some("prod"), 6379),
+            cfg("socks", Some("tools"), 1080),
+        ]);
+        app.run_command(Command::StartFilter);
+        for c in "ca".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.visible, vec![1]);
+
+        // Enter menutup mode edit tapi filter tetap aktif.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.filter_editing);
+        assert_eq!(app.filter, "ca");
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.filter.is_empty());
+        assert_eq!(app.visible, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn filter_matches_ssh_host_and_port() {
+        let mut app = app_with(vec![
+            cfg("db", Some("prod"), 3307),
+            cfg("socks", Some("tools"), 1080),
+        ]);
+        app.run_command(Command::StartFilter);
+        for c in "1080".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.visible, vec![1]);
+    }
+
+    #[test]
+    fn navigation_clamps_at_edges() {
+        let mut app = app_with(vec![cfg("a", None, 1), cfg("b", None, 2)]);
+        app.set_focus(Focus::List);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.list_state.selected(), Some(0));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.list_state.selected(), Some(1));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.list_state.selected(), Some(1));
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.list_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn tab_switches_focus_and_sidebar_clamps() {
+        let mut app = app_with(vec![cfg("a", Some("prod"), 1)]);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.group_state.selected(), Some(1));
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.focus, Focus::List);
+    }
+
+    #[test]
+    fn start_on_group_queues_group_action() {
+        let mut app = app_with(vec![cfg("a", Some("prod"), 1)]);
+        app.set_focus(Focus::Sidebar);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char('s')));
+        let actions = app.take_actions();
+        assert!(matches!(&actions[0], Action::StartGroup(g) if g == "prod"));
+    }
+
+    #[test]
+    fn start_on_all_queues_start_all() {
+        let mut app = app_with(vec![cfg("a", Some("prod"), 1)]);
+        app.set_focus(Focus::Sidebar);
+        app.handle_key(key(KeyCode::Char('s')));
+        assert!(matches!(app.take_actions()[0], Action::StartAll));
+    }
+
+    #[test]
+    fn toggle_queues_start_for_stopped_tunnel() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        app.set_focus(Focus::List);
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(matches!(app.take_actions()[0], Action::Start(0)));
+    }
+
+    #[test]
+    fn edit_and_delete_require_list_focus() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        app.set_focus(Focus::Sidebar);
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(matches!(app.mode, AppMode::Normal));
+        assert!(app.take_actions().is_empty());
+
+        app.set_focus(Focus::List);
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.mode, AppMode::Confirm(_)));
+    }
+
+    #[test]
+    fn confirm_defaults_to_no() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        app.set_focus(Focus::List);
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Enter)); // default = No
+        assert!(matches!(app.mode, AppMode::Normal));
+        assert!(app.take_actions().is_empty());
+
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.take_actions()[0], Action::DeleteTunnel(0)));
+    }
+
+    #[test]
+    fn form_saves_through_enter_and_reports_errors() {
+        let mut app = app_with(vec![]);
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(matches!(app.mode, AppMode::Form(_)));
+
+        // Field wajib masih kosong → validasi gagal, form tetap terbuka.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, AppMode::Form(_)));
+        assert!(app.take_actions().is_empty());
+
+        // Isi field wajib: Name, Local Port, Remote Port, SSH Host.
+        let type_text = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle_key(key(KeyCode::Char(c)));
+            }
+        };
+        type_text(&mut app, "db"); // Name
+        app.handle_key(key(KeyCode::Tab)); // Group
+        app.handle_key(key(KeyCode::Tab)); // Type (select)
+        app.handle_key(key(KeyCode::Tab)); // Local Port
+        type_text(&mut app, "3307");
+        app.handle_key(key(KeyCode::Tab)); // Remote Host (default localhost)
+        app.handle_key(key(KeyCode::Tab)); // Remote Port
+        type_text(&mut app, "3306");
+        app.handle_key(key(KeyCode::Tab)); // SSH Host
+        type_text(&mut app, "db.example.com");
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, AppMode::Normal));
+        let actions = app.take_actions();
+        let Action::AddTunnel(config) = &actions[0] else {
+            panic!("harus menghasilkan AddTunnel, dapat {:?}", actions.len());
+        };
+        assert_eq!(config.name, "db");
+        assert_eq!(config.local_port, 3307);
+        assert_eq!(config.remote_port, 3306);
+        assert_eq!(config.ssh_host, "db.example.com");
+    }
+
+    #[test]
+    fn form_rejects_invalid_port_and_keeps_input() {
+        let mut app = app_with(vec![]);
+        app.handle_key(key(KeyCode::Char('a')));
+        for c in "db".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Tab)); // Group
+        app.handle_key(key(KeyCode::Tab)); // Type
+        app.handle_key(key(KeyCode::Tab)); // Local Port
+        for c in "abc".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, AppMode::Form(_)));
+        assert!(app.take_actions().is_empty());
+    }
+
+    #[test]
+    fn clicking_status_column_toggles_tunnel() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        app.list_rect = Rect::new(10, 5, 40, 6);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.focus, Focus::List);
+        assert!(matches!(app.take_actions()[0], Action::Start(0)));
+    }
+
+    #[test]
+    fn clicking_sidebar_row_selects_group() {
+        let mut app = app_with(vec![cfg("a", Some("prod"), 1)]);
+        app.sidebar_rect = Rect::new(0, 2, 20, 5);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 3, // baris pertama = "All", kedua = "prod"
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.selected_group_name(), Some("prod"));
+        assert_eq!(app.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn clicking_hint_runs_command() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        app.hint_rects = vec![(Rect::new(0, 20, 6, 1), Command::Help)];
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.mode, AppMode::Help(_)));
+    }
+
+    #[test]
+    fn focus_tunnel_switches_group_when_needed() {
+        let mut app = app_with(vec![
+            cfg("a", Some("prod"), 1),
+            cfg("b", Some("tools"), 2),
+        ]);
+        app.group_state.select(Some(1)); // prod
+        app.refresh();
+        app.focus_tunnel(1);
+        assert_eq!(app.selected_group_name(), Some("tools"));
+        assert_eq!(app.selected_tunnel_index(), Some(1));
+    }
+
+    #[test]
+    fn log_is_capped() {
+        let mut app = app_with(vec![]);
+        for i in 0..(LOG_CAPACITY + 10) {
+            app.log_only(LogLevel::Info, &format!("entry {i}"));
+        }
+        assert_eq!(app.log.len(), LOG_CAPACITY);
+        assert_eq!(app.log[0].message, "entry 10");
+    }
+
+    #[test]
+    fn forward_and_state_labels() {
+        let mut app = app_with(vec![cfg("db", Some("prod"), 3307)]);
+        app.refresh();
+        let snap = &app.snapshots[0];
+        assert_eq!(snap.forward(), "L 3307 → localhost:3306");
+        assert_eq!(snap.ssh_target(), "deploy@db.example.com");
+        assert_eq!(snap.state_label(), "stopped");
+        assert!(snap.ssh_command().starts_with("ssh -N "));
+    }
+
+    fn force_status(app: &App, idx: usize, status: TunnelStatus) {
+        let mgr = app.manager.lock().unwrap();
+        mgr.tunnels[idx].force_status(status);
+    }
+
+    fn confirm_of(app: &App) -> &ConfirmScreen {
+        match &app.mode {
+            AppMode::Confirm(c) => c,
+            _ => panic!("mode bukan Confirm"),
+        }
+    }
+
+    #[test]
+    fn quit_without_running_tunnels_is_immediate() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(matches!(app.mode, AppMode::Normal));
+        assert!(matches!(app.take_actions()[0], Action::Quit));
+    }
+
+    #[test]
+    fn quit_with_running_tunnel_asks_confirmation() {
+        let mut app = app_with(vec![cfg("a", None, 1), cfg("b", None, 2)]);
+        force_status(&app, 0, TunnelStatus::Running);
+
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(matches!(app.mode, AppMode::Confirm(_)));
+        assert!(app.take_actions().is_empty(), "belum boleh keluar");
+        assert_eq!(confirm_of(&app).kind(), ConfirmKind::Quit);
+        assert!(
+            confirm_of(&app).message().contains("1 tunnel"),
+            "pesan harus menyebut jumlah tunnel: {}",
+            confirm_of(&app).message()
+        );
+
+        // Default tombol adalah "No" → Enter membatalkan.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, AppMode::Normal));
+        assert!(app.take_actions().is_empty());
+
+        // Konfirmasi ulang lalu jawab "y".
+        app.handle_key(key(KeyCode::Char('q')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.mode, AppMode::Normal));
+        assert!(matches!(app.take_actions()[0], Action::Quit));
+    }
+
+    #[test]
+    fn reconnecting_tunnel_also_counts_as_running() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        force_status(
+            &app,
+            0,
+            TunnelStatus::Reconnecting {
+                failures: 2,
+                backoff: 4,
+            },
+        );
+        app.refresh();
+        assert_eq!(app.active_count(), 1);
+
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(matches!(app.mode, AppMode::Confirm(_)));
+    }
+
+    #[test]
+    fn esc_cancels_quit_confirmation() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        force_status(&app, 0, TunnelStatus::Running);
+
+        app.handle_key(key(KeyCode::Char('q')));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, AppMode::Normal));
+        assert!(app.take_actions().is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_opens_quit_confirm_when_tunnel_running() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        force_status(&app, 0, TunnelStatus::Running);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, AppMode::Confirm(_)));
+        assert!(app.take_actions().is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_inside_form_opens_quit_confirm() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        force_status(&app, 0, TunnelStatus::Running);
+
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(matches!(app.mode, AppMode::Form(_)));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, AppMode::Confirm(_)));
+        assert!(app.take_actions().is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_quits_immediately_without_running_tunnels() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, AppMode::Normal));
+        assert!(matches!(app.take_actions()[0], Action::Quit));
+    }
+
+    #[test]
+    fn q_in_help_closes_help_without_quitting() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        force_status(&app, 0, TunnelStatus::Running);
+
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(matches!(app.mode, AppMode::Help(_)));
+
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(matches!(app.mode, AppMode::Normal));
+        assert!(app.take_actions().is_empty());
+    }
+
+    #[test]
+    fn delete_confirm_still_deletes_and_never_quits() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        force_status(&app, 0, TunnelStatus::Running);
+
+        app.set_focus(Focus::List);
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(confirm_of(&app).kind(), ConfirmKind::Delete);
+
+        app.handle_key(key(KeyCode::Char('y')));
+        let actions = app.take_actions();
+        assert!(matches!(actions[0], Action::DeleteTunnel(0)));
+        assert!(!actions.iter().any(|a| matches!(a, Action::Quit)));
+    }
+
+    #[test]
+    fn clicking_quit_hint_opens_confirmation() {
+        let mut app = app_with(vec![cfg("a", None, 1)]);
+        force_status(&app, 0, TunnelStatus::Running);
+        app.hint_rects = vec![(Rect::new(0, 20, 6, 1), Command::Quit)];
 
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 5,
-            row: 3,
+            column: 2,
+            row: 20,
             modifiers: KeyModifiers::NONE,
         });
+        assert!(matches!(app.mode, AppMode::Confirm(_)));
+        assert!(app.take_actions().is_empty());
+    }
+}
 
-        assert_eq!(app.table_state.selected(), Some(1));
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
+    use std::path::PathBuf;
+
+    fn build() -> App {
+        let mut mgr = TunnelManager::new(Some(PathBuf::from("/tmp/stm15-render-never-written.yaml")));
+        mgr.add_tunnel(cfg("db-primary", Some("prod"), 3307));
+        mgr.add_tunnel(cfg("cache", Some("prod"), 6379));
+        mgr.add_tunnel(cfg("socks", Some("tools"), 1080));
+        App::new(Arc::new(Mutex::new(mgr)))
+    }
+
+    fn cfg(name: &str, group: Option<&str>, port: u16) -> TunnelConfig {
+        TunnelConfig {
+            name: name.into(),
+            group: group.map(|s| s.into()),
+            tunnel_type: "local".into(),
+            local_port: port,
+            ssh_host: format!("{name}.example.com"),
+            ssh_port: 22,
+            ssh_user: "deploy".into(),
+            ssh_key: String::new(),
+            remote_host: "localhost".into(),
+            remote_port: 3306,
+            enabled: false,
+        }
+    }
+
+    fn empty_app() -> App {
+        let mgr = TunnelManager::new(Some(PathBuf::from("/tmp/stm15-render-never-written.yaml")));
+        App::new(Arc::new(Mutex::new(mgr)))
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn plain_text(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_without_panic_across_sizes() {
+        let mut app = build();
+        for (w, h) in [
+            (120, 40),
+            (100, 30),
+            (80, 24),
+            (70, 20),
+            (60, 20),
+            (40, 12),
+            (30, 8),
+            (20, 5),
+        ] {
+            render(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn sidebar_hidden_on_narrow_terminal() {
+        let mut app = build();
+        render(&mut app, 60, 20);
+        assert_eq!(app.sidebar_rect, Rect::new(0, 0, 0, 0));
+
+        render(&mut app, 100, 30);
+        assert!(app.sidebar_rect.width > 0);
+    }
+
+    #[test]
+    fn focus_changes_highlight_colour() {
+        let mut app = build();
+        app.set_focus(Focus::List);
+        let buf = render(&mut app, 120, 30);
+        let x = app.list_rect.x + 3;
+        let y = app.list_rect.y;
+        assert_eq!(buf[(x, y)].bg, Color::Cyan, "pane fokus harus disorot terang");
+
+        app.set_focus(Focus::Sidebar);
+        let buf = render(&mut app, 120, 30);
+        assert_eq!(buf[(x, y)].bg, Color::DarkGray, "pane tidak fokus harus redup");
+    }
+
+    #[test]
+    fn hint_rects_stay_on_the_last_row_without_overlap() {
+        let mut app = build();
+        render(&mut app, 120, 30);
+        assert!(!app.hint_rects.is_empty());
+
+        let mut prev_end = 0;
+        for (rect, _) in &app.hint_rects {
+            assert_eq!(rect.y, 29);
+            assert!(rect.x >= prev_end, "rect hint tidak boleh tumpang tindih");
+            assert!(rect.x + rect.width <= 120);
+            prev_end = rect.x + rect.width;
+        }
+        assert!(app.hint_rects.iter().any(|(_, c)| *c == Command::Help));
+    }
+
+    #[test]
+    fn help_hint_survives_narrow_terminal() {
+        let mut app = build();
+        render(&mut app, 60, 20);
+        assert!(
+            app.hint_rects.iter().any(|(_, c)| *c == Command::Help),
+            "bantuan harus tetap bisa diklik di terminal sempit"
+        );
+    }
+
+    #[test]
+    fn detail_pane_shows_selected_tunnel() {
+        let mut app = build();
+        app.set_focus(Focus::List);
+        let buf = render(&mut app, 120, 40);
+        let text = plain_text(&buf);
+        assert!(text.contains("db-primary · prod"), "{text}");
+        assert!(text.contains("via deploy@db-primary.example.com"), "{text}");
+        assert!(text.contains("tanpa error"), "{text}");
+    }
+
+    #[test]
+    fn overlays_render_without_panic() {
+        let mut app = build();
+        app.set_focus(Focus::List);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        render(&mut app, 80, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        render(&mut app, 80, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        render(&mut app, 80, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.run_command(Command::ToggleLog);
+        render(&mut app, 80, 24);
+    }
+
+    #[test]
+    fn empty_config_renders_placeholder() {
+        let mut app = empty_app();
+        let buf = render(&mut app, 100, 30);
+        let text = plain_text(&buf);
+        assert!(text.contains("Belum ada tunnel"), "{text}");
     }
 }

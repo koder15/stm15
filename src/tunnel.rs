@@ -209,7 +209,8 @@ impl Tunnel {
         (s.status.clone(), s.start_time, s.last_error.clone())
     }
 
-    fn build_ssh_args(&self) -> Vec<String> {
+    /// Argumen lengkap yang diberikan ke binary `ssh` (tanpa nama binary).
+    pub fn ssh_args(&self) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "-N".into(),
             "-o".into(), "StrictHostKeyChecking=accept-new".into(),
@@ -270,6 +271,15 @@ impl Tunnel {
         };
         args.push(dest);
         args
+    }
+}
+
+#[cfg(test)]
+impl Tunnel {
+    /// Hanya untuk tes: paksa status tanpa menjalankan proses ssh.
+    pub fn force_status(&self, status: TunnelStatus) {
+        let mut s = self.state.lock().unwrap();
+        s.status = status;
     }
 }
 
@@ -397,24 +407,6 @@ impl TunnelManager {
             }
         }
     }
-
-    // ── snapshot (for UI) ────────────────────────────────────────────────
-
-    pub fn snapshot(&self, index: usize) -> Option<(TunnelStatus, Option<Instant>, String)> {
-        self.tunnels.get(index).map(|t| t.snapshot())
-    }
-
-    pub fn status_summary(&self) -> String {
-        let mut running = 0;
-        for t in &self.tunnels {
-            if let Ok(s) = t.state.lock() {
-                if s.status == TunnelStatus::Running {
-                    running += 1;
-                }
-            }
-        }
-        format!("Active: {running}/{}", self.tunnels.len())
-    }
 }
 
 // ── process helpers ─────────────────────────────────────────────────────────
@@ -439,7 +431,7 @@ fn start_tunnel(t: &Tunnel) {
     }
     *t.health_port.lock().unwrap() = t.config.local_port;
 
-    let args = t.build_ssh_args();
+    let args = t.ssh_args();
     let local_port = t.config.local_port;
     let tunnel_type = t.config.tunnel_type.clone();
     let state = t.state.clone();

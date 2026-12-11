@@ -1,9 +1,12 @@
 mod app;
+mod dialog;
+mod form;
 mod tunnel;
+mod ui;
 
 use app::{execute_action, Action, App};
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
@@ -84,14 +87,13 @@ fn run_tui(
                 Event::Key(key)
                     if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
                 {
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers == crossterm::event::KeyModifiers::CONTROL
-                    {
-                        return Ok(());
-                    }
+                    // Ctrl+C ikut ditangani app supaya lewat konfirmasi quit.
                     app.handle_key(key);
                 }
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
+                // Resize ditangani otomatis oleh ratatui pada draw berikutnya;
+                // event-nya tetap dibaca supaya tidak menumpuk.
+                Event::Resize(_, _) => {}
                 _ => {}
             }
         }
